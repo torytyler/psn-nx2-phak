@@ -50,6 +50,54 @@ class Unsupported(Exception):
     pass
 
 
+# A compact instruction: only what this file reads of capstone's CsInsn. A CsInsn keeps a copy of capstone's
+# 1864-byte _cs_detail, so a 28 MB module's 7.7M instructions held as CsInsn objects cost ~16 GB and this
+# recompiler ran a 24 GB host out of memory on Phantasy Star Nova's main module; these cost ~400 bytes each
+# and the C they produce is byte-identical (checked against mod_libc/libgxm_es4/libgpu_es4/libscemp4/
+# libsceavplayer's parts, 2026-11-27).
+class _Shift:
+    __slots__ = ("type", "value")
+    def __init__(self, t=0, v=0):
+        self.type, self.value = t, v
+
+
+class _Mem:
+    __slots__ = ("base", "index", "scale", "disp", "lshift")
+    def __init__(self, base=0, index=0, scale=0, disp=0, lshift=0):
+        self.base, self.index, self.scale, self.disp, self.lshift = base, index, scale, disp, lshift
+
+
+_NO_SHIFT = _Shift()
+_NO_MEM = _Mem()
+
+
+class _Op:
+    """one operand: cs_arm_op's fields recomp.py reads (mem/shift are shared placeholders when absent, so an
+    access is never an AttributeError, as capstone's always-present union members are not)"""
+    __slots__ = ("type", "reg", "imm", "mem", "shift", "fp", "vector_index")
+    def __init__(self, o):
+        self.type, self.reg, self.imm = o.type, o.reg, o.imm
+        m = o.mem
+        self.mem = _Mem(m.base, m.index, m.scale, m.disp, m.lshift) if o.type == ARM_OP_MEM else _NO_MEM
+        sh = o.shift
+        self.shift = _Shift(sh.type, sh.value) if sh.type != ARM_SFT_INVALID else _NO_SHIFT
+        self.fp = getattr(o, "fp", 0.0)
+        self.vector_index = getattr(o, "vector_index", 0)
+
+
+class _Insn:
+    __slots__ = ("address", "size", "id", "mnemonic", "op_str", "operands", "cc", "bytes", "writeback", "update_flags")
+    def __init__(self, i):
+        self.address, self.size, self.id = i.address, i.size, i.id
+        self.mnemonic, self.op_str = i.mnemonic, i.op_str
+        self.operands = tuple(_Op(o) for o in i.operands)
+        self.cc, self.writeback, self.update_flags = i.cc, i.writeback, i.update_flags
+        self.bytes = bytes(i.bytes)
+
+    def reg_name(self, rid, default=None):
+        return md.reg_name(rid, default)
+
+
 class Fn:
     def __init__(self, entry, insns, entries, arm=False):
         self.entry, self.insns, self.entries, self.arm = entry, insns, entries, arm
@@ -1335,7 +1383,7 @@ def main():
             c = code(lo, hi + 1)
             pos = 0
             while c and pos < len(c):
-                got = list(dis.disasm(c[pos:], lo + pos))
+                got = [_Insn(i) for i in dis.disasm(c[pos:], lo + pos)]
                 insns += got
                 pos = (got[-1].address + got[-1].size - lo) if got else pos
                 if pos < len(c) and (not got or got[-1].address + got[-1].size - lo == pos):

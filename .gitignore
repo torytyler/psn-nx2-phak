@@ -39,3 +39,7 @@ dev/psnova/uitex/specwork/apply_spec.before-bc1.py
 # fonts you supply for a pack's localization (Glenth Regular for Phantasy Star Nova's English): not redistributable
 packs/*/english/fonts/*.ttf
 packs/*/english/fonts/*.otf
+
+# this fork's scratch (build logs, extracted packages, reference outputs)
+_incoming/
+toolchain-setup.log

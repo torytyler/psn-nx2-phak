@@ -277,6 +277,10 @@ def build_image(m, names, linked=None, var_base=VAR_BASE):
     return blocks, var_names
 
 
+_CACHE_MISS = object()
+CACHE_MAX = int(os.environ.get("ANALYZE_CACHE_MAX") or 300000)   # instructions memoised before the cache is dropped
+
+
 class Analyser:
     def __init__(self, m, text_lo, text_hi):
         self.m, self.lo, self.hi = m, text_lo, text_hi
@@ -288,14 +292,22 @@ class Analyser:
 
     def insn(self, a, arm):
         k = (a, arm)
-        if k not in self.cache:
+        got = self.cache.get(k, _CACHE_MISS)
+        if got is _CACHE_MISS:
             o = a - self.lo
             if not (0 <= o < len(self.code) - 1):
-                self.cache[k] = None
+                got = None
             else:
                 got = next((arm and self.arm or self.th).disasm(bytes(self.code[o:o + 4]), a, 1), None)
-                self.cache[k] = got
-        return self.cache[k]
+            # The cache is pure memoisation (nothing iterates it), and a retained CsInsn costs about 2 KB (a
+            # CsInsn copies capstone's 1864-byte _cs_detail): a 28 MB module's 7.7M instructions would be
+            # 16 GB. Phantasy Star Nova's main module ran the machine out of memory at 40% of discovery on a
+            # 24 GB host before this bound; dropping the whole table re-disassembles a few hundred thousand
+            # instructions and changes nothing the analysis returns.
+            if len(self.cache) >= CACHE_MAX:
+                self.cache.clear()
+            self.cache[k] = got
+        return got
 
     def word(self, a):
         o = a - self.lo
