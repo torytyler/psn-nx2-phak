@@ -63,9 +63,10 @@ done:
 }
 #endif
 
-static SDL_GPUComputePipeline *pipe[NPASS][8]; static int pipe_tried[NPASS][8];
+/* (named pipelines, not pipe: <unistd.h> declares int pipe(int[2]), and the two collide on newlib) */
+static SDL_GPUComputePipeline *pipelines[NPASS][8]; static int pipe_tried[NPASS][8];
 static SDL_GPUComputePipeline *pipeline(SDL_GPUDevice *dev, int pass, int perm) {
-	if (pipe_tried[pass][perm]) return pipe[pass][perm];
+	if (pipe_tried[pass][perm]) return pipelines[pass][perm];
 	pipe_tried[pass][perm] = 1;
 	const Pass *p = &passes[pass];
 	SDL_GPUComputePipelineCreateInfo ci = { .num_samplers = (Uint32)p->nsamp, .num_readonly_storage_buffers = (Uint32)p->nrobuf, .num_readwrite_storage_textures = (Uint32)p->nimg,
@@ -79,10 +80,10 @@ static SDL_GPUComputePipeline *pipeline(SDL_GPUDevice *dev, int pass, int perm) 
 	}
 #endif
 	else { fprintf(stderr, "    fsr: no shader format this device takes\n"); return 0; }
-	pipe[pass][perm] = SDL_CreateGPUComputePipeline(dev, &ci);
-	if (!pipe[pass][perm]) fprintf(stderr, "    fsr: %s pipeline: %s\n", p->name, SDL_GetError());
+	pipelines[pass][perm] = SDL_CreateGPUComputePipeline(dev, &ci);
+	if (!pipelines[pass][perm]) fprintf(stderr, "    fsr: %s pipeline: %s\n", p->name, SDL_GetError());
 	free(msl);
-	return pipe[pass][perm];
+	return pipelines[pass][perm];
 }
 
 /* ---- the constants (ffx_fsr3upscaler_private.h's Fsr3UpscalerConstants = the shaders' cbFSR3Upscaler, std140) */

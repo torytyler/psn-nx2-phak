@@ -691,6 +691,19 @@ int main(int argc, char **argv) {
 	signal(SIGPIPE, SIG_IGN);   /* (a write to a connection the other end closed is an error to handle, not the end of the game: the online service's own sockets) */
 #endif
 	plat_set_crash_handler(on_crash);
+	/* A .nro is handed no command line: the homebrew loader gives a NRO whatever arguments the launcher
+	 * had, which is nothing we can rely on. On Switch 2 the same three things therefore come from env.txt --
+	 * RECOMP_IMG (the guest image), RECOMP_ENTRY (module_start, hex) and RECOMP_MODULES (the modules'
+	 * images, comma separated) -- and the command line, where there is one, still wins. */
+	if (argc < 3) {
+		const char *e_img = getenv("RECOMP_IMG"), *e_entry = getenv("RECOMP_ENTRY");
+		if (e_img && *e_img && e_entry && *e_entry) {
+			static char *from_env[4];
+			from_env[0] = argv[0]; from_env[1] = (char *)e_img; from_env[2] = (char *)e_entry; from_env[3] = 0;
+			argv = from_env; argc = 3;
+			fprintf(stderr, "[host] no command line: image %s, entry %s (env.txt)\n", e_img, e_entry);
+		}
+	}
 	if (argc < 3) { fprintf(stderr, "usage: %s <image.img> <module_start hex> [max import calls]\n", argv[0]); return 1; }
 	settings_load(getenv("RECOMP_SETTINGS"));   /* settings.ini in the game's directory (runtime/core/settings.h); RECOMP_SETTINGS=path another file */
 	/* under it, the shared settings every game reads (the launcher's Settings page): a played run's only -- a scripted one
@@ -727,5 +740,5 @@ int main(int argc, char **argv) {
 	game_entry = strtoul(argv[2], 0, 16);
 	if (!guest_lookup(game_entry & ~1u)) { fprintf(stderr, "%#x is not a recompiled function\n", game_entry); return 1; }
 	window_run(game, 0);   /* window.c: on its own thread with a window, or right here headless */
-	return 0;
+	plat_exit(0);          /* (platform.h: exit() on the desktop, libnx's teardown on Switch 2) */
 }

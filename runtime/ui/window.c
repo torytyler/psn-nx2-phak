@@ -961,8 +961,19 @@ void window_run(void *(*fn)(void *), void *arg) {
 		SDL_Surface *icon = ip ? SDL_LoadPNG(ip) : NULL; if (icon) { SDL_SetWindowIcon(win, icon); SDL_DestroySurface(icon); }
 	}
 	SDL_SetWindowPosition(win, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED);
+	/* SDL's own diagnostics (the reason a swapchain could not be made, for one) go through SDL_Log, which
+	 * reaches this port's log only at the priorities it lets through. RECOMP_SDL_LOG=1 opens it up. */
+	if (getenv("RECOMP_SDL_LOG")) SDL_SetLogPriorities(SDL_LOG_PRIORITY_DEBUG);   /* (SDL 3.4 renamed SDL_LogSetAllPriority) */
 	{ extern void *gfx_gpu_create_device(void); gpu = gfx_gpu_create_device(); }
-	if (gpu) SDL_ClaimWindowForGPUDevice(gpu, win);
+	if (gpu) {
+		/* The claim is what creates the swapchain, and its failure is reported nowhere else: the result and
+		 * SDL's error string are the only way to tell why (Switch 2: the VK_NN_vi_surface swapchain). */
+		if (!SDL_ClaimWindowForGPUDevice(gpu, win)) {
+			fprintf(stderr, "    window: claim for GPU device FAILED: %s\n", SDL_GetError());
+		} else {
+			fprintf(stderr, "    window: claimed for the GPU device (%s)\n", SDL_GetGPUDeviceDriver(gpu));
+		}
+	}
 	if (gpu) {
 		/* the swapchain's present mode. On Vulkan, mailbox where the display has it: with vsync (fifo) this loop's submit
 		 * waits for the swapchain image on the GPU's one queue, and every scene the game submits after it waits out the
@@ -994,7 +1005,18 @@ void window_run(void *(*fn)(void *), void *arg) {
 	{ char b[16]; settings_str("aspect", "fit", b, sizeof b);
 	  aspect_mode = !strcmp(b, "stretch") ? ASPECT_STRETCH : !strcmp(b, "fill") ? ASPECT_FILL : ASPECT_FIT; }   /* window_set_aspect also saves: read it in directly instead, nothing changed yet */
 	if (settings_int("fullscreen", 0)) SDL_SetWindowFullscreen(win, true);
-	if (gpu) overlay_init(gpu, win, SDL_GetGPUSwapchainTextureFormat(gpu, win));
+	if (gpu) {
+		SDL_GPUTextureFormat fmt = SDL_GetGPUSwapchainTextureFormat(gpu, win);
+		fprintf(stderr, "    window: swapchain texture format %d%s\n", (int)fmt,
+		        fmt == SDL_GPU_TEXTUREFORMAT_INVALID ? " INVALID (no swapchain: see the claim line above)" : "");
+		if (fmt == SDL_GPU_TEXTUREFORMAT_INVALID) {
+			/* An invalid format is a debug assertion inside ImGui's SDL_GPU backend. Letting it end the process
+			 * would hide whatever the game does next, which is the more interesting failure; the overlay's
+			 * tint is not worth a run. */
+			fmt = SDL_GPU_TEXTUREFORMAT_B8G8R8A8_UNORM;
+		}
+		overlay_init(gpu, win, fmt);
+	}
 	SDL_Gamepad *pad = pad_open(0);
 	int pad_back = 0, pad_start = 0, pad_combo_latch = 0;
 	uint64_t last_overlay_t = 0;

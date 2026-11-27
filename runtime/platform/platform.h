@@ -31,6 +31,12 @@ typedef void (*PlatCrashFn)(const char *what, void *addr);
 void plat_set_crash_handler(PlatCrashFn fn);
 void plat_backtrace(FILE *f);                            /* this thread's native stack, best effort */
 
+/* leaving. exit(rc) on the desktop hosts. On Switch 2 a NRO cannot simply return: libnx's teardown runs
+ * and the homebrew loader has to be told what comes next, so platform_switch.c does that (SW2_NEXT_LOAD,
+ * read from env.txt, names the program to start -- the dev loop uses the SSH server, so its own `launch`
+ * hands the console back to something that can fetch the log). */
+void plat_exit(int rc) __attribute__((noreturn));
+
 /* time and processors */
 int plat_cpu_count(void);                                /* online logical processors */
 double plat_cpu_seconds(void);                           /* this process's CPU time so far, user + system */

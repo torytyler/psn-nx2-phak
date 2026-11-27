@@ -1684,21 +1684,21 @@ typedef struct Fiber {
 	Cpu cpu;
 } Fiber;
 #define FIBER_TAG 0x52424946u   /* 'FIBR' at +0 of the game's SceFiber; the Fiber's address at +8 */
-static pthread_mutex_t flock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t fiber_lock = PTHREAD_MUTEX_INITIALIZER;
 static __thread Fiber *cur_fiber;   /* on a fiber's host thread: the fiber */
 static Fiber *fiber_of(uint32_t addr) {
 	if (!addr || (addr & 7) || RD32(addr) != FIBER_TAG) return 0;
 	return (Fiber *)(uintptr_t)RD64(addr + 8);
 }
-static pthread_cond_t *thread_fcv(Thread *t) { if (!t->fcv) { t->fcv = malloc(sizeof *t->fcv); pthread_cond_init(t->fcv, 0); } return t->fcv; }   /* flock held */
+static pthread_cond_t *thread_fcv(Thread *t) { if (!t->fcv) { t->fcv = malloc(sizeof *t->fcv); pthread_cond_init(t->fcv, 0); } return t->fcv; }   /* fiber_lock held */
 static void fiber_identity(Fiber *f) {   /* the fiber's host thread is the thread it runs under: uid, TLS (sceKernelGetThreadId, errno, ...) */
 	Thread *t = f->thread;
 	cur_tid = t->uid; cur_thread = t == &main_thread ? 0 : t; recomp_tpidruro = t->tls; cur_fiber = f;
 }
-static void fiber_park(Fiber *f) {   /* flock held: until a Run/Switch resumes it; a finalize ends the host thread (its guest stack is abandoned) */
-	while (!f->go && !f->finalize) pthread_cond_wait(&f->cv, &flock);
+static void fiber_park(Fiber *f) {   /* fiber_lock held: until a Run/Switch resumes it; a finalize ends the host thread (its guest stack is abandoned) */
+	while (!f->go && !f->finalize) pthread_cond_wait(&f->cv, &fiber_lock);
 	f->go = 0;
-	if (f->finalize) { pthread_mutex_unlock(&flock); pthread_cond_destroy(&f->cv); free(f); pthread_exit(0); }
+	if (f->finalize) { pthread_mutex_unlock(&fiber_lock); pthread_cond_destroy(&f->cv); free(f); pthread_exit(0); }
 	fiber_identity(f);
 	if (f->run_arg_p) WR32(f->run_arg_p, f->run_arg);
 }
@@ -1713,26 +1713,26 @@ static void *fiber_main(void *p) {
 	  if (waitstats_on()) waitstats_name(f->name);
 	}
 	recomp_runfast();
-	pthread_mutex_lock(&flock);
+	pthread_mutex_lock(&fiber_lock);
 	fiber_identity(f);
 	Cpu *c = &f->cpu;
 	memset(c, 0, sizeof *c);
 	c->r[0] = f->arg_init; c->r[1] = f->run_arg;
 	c->r[13] = f->ctx ? (f->ctx + f->ctx_size) & ~7u : f->sp0; c->r[14] = 0xfffffffe; c->fpscr = 0x03000000;
-	pthread_mutex_unlock(&flock);
+	pthread_mutex_unlock(&fiber_lock);
 	extern GuestFn guest_lookup(uint32_t a);
 	GuestFn fn = guest_lookup(f->entry & ~1u);
 	if (fn) fn(c); else fprintf(stderr, "fiber '%s': entry %#x is not recompiled code\n", f->name, f->entry);
 	/* an entry that returns: the SDK forbids it (a fiber ends by returning to its thread); hand control back so the thread isn't lost */
 	fprintf(stderr, "fiber '%s' returned from its entry %#x (the SDK requires sceFiberReturnToThread)\n", f->name, f->entry);
-	pthread_mutex_lock(&flock);
+	pthread_mutex_lock(&fiber_lock);
 	Thread *t = f->thread;
 	f->state = F_SUSPENDED; f->run_arg_p = 0; t->fiber = 0; t->fret_arg = 0; t->fgo = 1; pthread_cond_broadcast(thread_fcv(t));
 	fiber_park(f);
-	pthread_mutex_unlock(&flock);
+	pthread_mutex_unlock(&fiber_lock);
 	return 0;
 }
-static void fiber_resume(Fiber *f, Thread *t, uint32_t arg) {   /* flock held: f runs under t, told arg */
+static void fiber_resume(Fiber *f, Thread *t, uint32_t arg) {   /* fiber_lock held: f runs under t, told arg */
 	f->thread = t; f->run_arg = arg; f->state = F_RUNNING; t->fiber = f;
 	if (f->started) { f->go = 1; pthread_cond_broadcast(&f->cv); return; }
 	f->started = 1;
@@ -1742,10 +1742,10 @@ static void fiber_resume(Fiber *f, Thread *t, uint32_t arg) {   /* flock held: f
 static void fiber_thread_exits(void) {   /* h_exit_thread on a fiber's host thread: the thread's own host thread, parked in h_fiber_run, ends too */
 	Fiber *f = cur_fiber;
 	if (!f) return;
-	pthread_mutex_lock(&flock);
+	pthread_mutex_lock(&fiber_lock);
 	Thread *t = f->thread;
 	t->fiber = 0; t->fexit = 1; t->fgo = 1; pthread_cond_broadcast(thread_fcv(t));
-	pthread_mutex_unlock(&flock);
+	pthread_mutex_unlock(&fiber_lock);
 }
 static uint32_t fiber_init(Cpu *c, uint32_t fiber, uint32_t name, uint32_t entry, uint32_t arg, uint32_t ctx, uint32_t size) {
 	if (!fiber || !entry || !name) return E_FIBER_NULL;
@@ -1768,8 +1768,8 @@ static void h_fiber_run(Cpu *c) {   /* (fiber, argOnRunTo, *argOnReturn): from a
 	if (!f) { RET(E_FIBER_INVALID); return; }
 	if (cur_fiber) { RET(E_FIBER_PERMISSION); return; }
 	Thread *t = SELF();
-	pthread_mutex_lock(&flock);
-	if (f->state == F_RUNNING) { pthread_mutex_unlock(&flock); RET(E_FIBER_STATE); return; }
+	pthread_mutex_lock(&fiber_lock);
+	if (f->state == F_RUNNING) { pthread_mutex_unlock(&fiber_lock); RET(E_FIBER_STATE); return; }
 	t->tls = recomp_tpidruro;   /* this host thread IS the thread: its TLS is what its fibers share */
 	if (!f->ctx) {   /* context-less: a fresh start every run, on this thread's stack below the caller */
 		if (f->started) {   /* its previous run is parked mid-entry: that incarnation ends; a new host thread starts the entry over */
@@ -1780,22 +1780,22 @@ static void h_fiber_run(Cpu *c) {   /* (fiber, argOnRunTo, *argOnReturn): from a
 		f->sp0 = (c->r[13] - 512) & ~7u;
 	}
 	fiber_resume(f, t, A1);
-	while (!t->fgo) pthread_cond_wait(thread_fcv(t), &flock);
+	while (!t->fgo) pthread_cond_wait(thread_fcv(t), &fiber_lock);
 	t->fgo = 0;
-	if (t->fexit) { pthread_mutex_unlock(&flock); pthread_exit(0); }   /* the fiber ended the thread */
+	if (t->fexit) { pthread_mutex_unlock(&fiber_lock); pthread_exit(0); }   /* the fiber ended the thread */
 	uint32_t ret = t->fret_arg;
-	pthread_mutex_unlock(&flock);
+	pthread_mutex_unlock(&fiber_lock);
 	if (A2) WR32(A2, ret);
 	RET(0);
 }
 static void h_fiber_return(Cpu *c) {   /* (argOnReturn, *argOnRun): from a fiber, back to its thread */
 	Fiber *f = cur_fiber;
 	if (!f) { RET(E_FIBER_PERMISSION); return; }
-	pthread_mutex_lock(&flock);
+	pthread_mutex_lock(&fiber_lock);
 	Thread *t = f->thread;
 	f->state = F_SUSPENDED; f->run_arg_p = A1; t->fiber = 0; t->fret_arg = A0; t->fgo = 1; pthread_cond_broadcast(thread_fcv(t));
 	fiber_park(f);   /* resumed by a later Run (perhaps from another thread): *argOnRun written */
-	pthread_mutex_unlock(&flock);
+	pthread_mutex_unlock(&fiber_lock);
 	RET(0);
 }
 static void h_fiber_switch(Cpu *c) {   /* (fiber, argOnRunTo, *argOnRun): from a fiber, to another, under the same thread */
@@ -1803,8 +1803,8 @@ static void h_fiber_switch(Cpu *c) {   /* (fiber, argOnRunTo, *argOnRun): from a
 	if (!A0) { RET(E_FIBER_NULL); return; }
 	if (!g) { RET(E_FIBER_INVALID); return; }
 	if (!f) { RET(E_FIBER_PERMISSION); return; }
-	pthread_mutex_lock(&flock);
-	if (g->state == F_RUNNING) { pthread_mutex_unlock(&flock); RET(E_FIBER_STATE); return; }
+	pthread_mutex_lock(&fiber_lock);
+	if (g->state == F_RUNNING) { pthread_mutex_unlock(&fiber_lock); RET(E_FIBER_STATE); return; }
 	if (!g->ctx) {
 		if (g->started) { Fiber *old = g; g = calloc(1, sizeof *g); *g = *old; g->started = g->go = 0; pthread_cond_init(&g->cv, 0); WR64(g->addr + 8, (uint64_t)(uintptr_t)g); old->finalize = 1; pthread_cond_broadcast(&old->cv); }
 		g->sp0 = (c->r[13] - 512) & ~7u;   /* below this fiber's own stack (the thread's, if this one is context-less too) */
@@ -1812,7 +1812,7 @@ static void h_fiber_switch(Cpu *c) {   /* (fiber, argOnRunTo, *argOnRun): from a
 	f->state = F_SUSPENDED; f->run_arg_p = A2;
 	fiber_resume(g, f->thread, A1);
 	fiber_park(f);
-	pthread_mutex_unlock(&flock);
+	pthread_mutex_unlock(&fiber_lock);
 	RET(0);
 }
 static void h_fiber_get_self(Cpu *c) { if (!A0) { RET(E_FIBER_NULL); return; } WR32(A0, cur_fiber ? cur_fiber->addr : 0); RET(0); }   /* (SceFiber **): 0 on a thread */
@@ -1820,12 +1820,12 @@ static void h_fiber_finalize(Cpu *c) {
 	Fiber *f = fiber_of(A0);
 	if (!A0) { RET(E_FIBER_NULL); return; }
 	if (!f) { RET(E_FIBER_INVALID); return; }
-	pthread_mutex_lock(&flock);
-	if (f->state == F_RUNNING) { pthread_mutex_unlock(&flock); RET(E_FIBER_STATE); return; }
+	pthread_mutex_lock(&fiber_lock);
+	if (f->state == F_RUNNING) { pthread_mutex_unlock(&fiber_lock); RET(E_FIBER_STATE); return; }
 	WR32(f->addr, 0); WR64(f->addr + 8, 0);
 	if (f->started) { f->finalize = 1; pthread_cond_broadcast(&f->cv); }   /* its parked host thread frees it */
 	else { pthread_cond_destroy(&f->cv); free(f); }
-	pthread_mutex_unlock(&flock);
+	pthread_mutex_unlock(&fiber_lock);
 	RET(0);
 }
 static void h_fiber_info(Cpu *c) {   /* (fiber, *SceFiberInfo 0x170): entry, argOnInitialize, addrContext, sizeContext, name[32], sizeContextMargin */

@@ -100,7 +100,13 @@ def main(argv):
     if len(argv) < 2: sys.stdout.write(__doc__); return 1
     BASE = os.path.abspath(argv[0]); OUT = os.path.abspath(argv[1])
     mods = argv[2:] or (ENV.get("RECOMP_MODULE_BASES") or "").split()
-    WIN = HOSTED_WINDOWS or ENV.get("TARGET") == "windows"
+    # (a build started ON Windows is a Windows build unless TARGET names another one: TARGET=switch2 cross-compiles)
+    WIN = (HOSTED_WINDOWS or ENV.get("TARGET") == "windows") and ENV.get("TARGET") != "switch2"
+    # TARGET=switch2: Nintendo Switch 2, cross-compiled with devkitPro's devkitA64 and linked against
+    # libounce (kaiHEN's libnx) and OunceVK (the Switch 2's Vulkan driver), producing a .nro. The SDL3 it
+    # uses is our own build of devkitPro's SDL fork with the Vulkan GPU backend and VK_NN_vi_surface
+    # (see STATE.md 5e and tools/patch_sdl_switch_vulkan.py); SW2_SDL points at that build.
+    SW2 = ENV.get("TARGET") == "switch2"
     PROFILE, VERIFY = ENV.get("PROFILE"), ENV.get("VERIFY")
     # RECOMP_CPU: the processor the code is compiled for. native (the default when a machine builds for itself): its own,
     # every instruction it has. Each player compiles their own copy, so nothing has to run anywhere else; on x86-64 the
@@ -110,7 +116,7 @@ def main(argv):
     # RECOMP_CFLAGS: more code generation flags (experiments: -O3, -flto=thin). Each set keeps its own objects.
     # The objects are kept per processor, by the name the compiler resolves native to (apple-m4, znver5): an install moved
     # to another machine rebuilds rather than running instructions its processor may not have.
-    cross = WIN and not HOSTED_WINDOWS
+    cross = (WIN and not HOSTED_WINDOWS) or SW2
     cpu = "generic" if cross else (ENV.get("RECOMP_CPU") or "native")
     machine = platform.machine().lower()
     CPUFLAGS = [] if cpu == "generic" else [("-mcpu=" if machine in ("arm64", "aarch64") else "-march=") + cpu]
@@ -147,6 +153,35 @@ def main(argv):
         if not os.path.isfile(os.path.join(MT, "SDL3", "lib", "libSDL3.0.dylib")): die(f"no Mac toolchain at {MT}: run runtime/platform/macos/setup-toolchain.sh")
         sdl_cflags = ["-I" + os.path.join(MT, "SDL3", "include")]
         sdl_libs = ["-L" + os.path.join(MT, "SDL3", "lib"), "-lSDL3", "-Wl,-rpath,@executable_path"]   # (found beside the binary: copied there below)
+    elif SW2:
+        # devkitA64's GCC builds the generated C as well as the runtime. -mcpu comes from libounce's own
+        # switch2_cpu.mk (the A78C cores); -mtp=soft and -fPIE are what its rules use. The compat header is
+        # force-included the way win32_compat.h is: newlib gaps, spelled POSIX (platform/switch/).
+        DKP = ENV.get("DEVKITPRO") or "C:/msys64/opt/devkitpro"
+        SW2SDL = ENV.get("SW2_SDL") or os.path.join(ROOT, "..", "SDL-switch34")   # (<root>/../SDL-switch34: the sibling _ref/ checkout)
+        A64 = os.path.join(DKP, "devkitA64", "bin", "aarch64-none-elf-")
+        if not os.path.isfile(A64 + "gcc" + exe): die(f"no devkitA64 at {DKP}: install devkitPro with libounce (the Switch 2 add-on)")
+        if not os.path.isfile(os.path.join(SW2SDL, "build-switch2", "libSDL3.a")): die(f"no Switch 2 SDL3 at {SW2SDL}: build it (STATE.md 5e), or set SW2_SDL")
+        CC = A64 + "gcc" + exe; CXX = A64 + "g++" + exe
+        SW2INC = os.path.join(RT, "platform", "switch")
+        FLAGS += ["-mcpu=cortex-a78c+crypto", "-mtp=soft", "-fPIE", "-D__SWITCH__", "-D__SWITCH2__",
+                  "-include", os.path.join(SW2INC, "switch_compat.h"), "-I", os.path.join(SW2INC, "include"),
+                  "-isystem", os.path.join(DKP, "libounce", "include"),
+                  "-I", os.path.join(DKP, "portlibs", "switch2", "include"),
+                  "-I", os.path.join(DKP, "portlibs", "switch", "include")]
+        PLATFORM = [part("platform_switch"), os.path.join(RT, "platform", "switch", "switch_compat.c")]
+        sdl_cflags = ["-I" + os.path.join(SW2SDL, "include")]
+        # libouncevk.a is the Vulkan driver (249 vk* entry points, incl. vkCreateViSurfaceNN); libvulkan.a in
+        # portlibs/switch2 is a 30-byte placeholder. -Wl,-u keeps the archive's entry point past --gc-sections,
+        # which switch.specs passes.
+        sdl_libs = [os.path.join(SW2SDL, "build-switch2", "libSDL3.a"),
+                    # libouncevk-gl.a, not libouncevk.a: it is the same Vulkan driver PLUS the real EGL/GL
+                    # (45 egl* entry points). Both contain vulkan.o, so linking both is a duplicate-symbol
+                    # error. The GL half is needed only because SDL's switch driver still compiles its EGL
+                    # path (SDL_switchvideo.h carries an EGLSurface field) and portlibs/switch2's libEGL.a
+                    # is an 8-byte placeholder.
+                    os.path.join(DKP, "portlibs", "switch2", "lib", "libouncevk-gl.a"),
+                    "-Wl,-u,vkGetInstanceProcAddr"]
     else:
         sdl_cflags = out_of(["pkg-config", "--cflags", "sdl3"]); sdl_libs = out_of(["pkg-config", "--libs", "sdl3"])
     # CC/CXX: clang where it's installed -- macOS's compiler and the Android NDK's, so every platform builds
@@ -156,7 +191,7 @@ def main(argv):
     CXX = CXX or ("clang++" if shutil.which("clang++") else "c++")
     tag = "" if not CPUFLAGS else "_" + (resolved_cpu(CC, CPUFLAGS[0]) if cpu == "native" else cpu)
     if extra: tag += "_" + hashlib.sha1(" ".join(extra).encode()).hexdigest()[:8]
-    OBJ = os.path.join(os.path.dirname(BASE), "obj" + ("_prof" if PROFILE else "") + ("_verify" if VERIFY else "") + ("_win" if WIN else "") + ("_lt" if LT else "") + ("_mt" if MT else "") + tag)
+    OBJ = os.path.join(os.path.dirname(BASE), "obj" + ("_prof" if PROFILE else "") + ("_verify" if VERIFY else "") + ("_win" if WIN else "") + ("_lt" if LT else "") + ("_mt" if MT else "") + ("_sw2" if SW2 else "") + tag)
     os.makedirs(OBJ, exist_ok=True)
     # PROFILE=1: compile the guest code with its per-instruction hook (the host's profiler); objects in obj_prof/
     if PROFILE: FLAGS.append("-DRECOMP_TRACE")
@@ -195,6 +230,10 @@ def main(argv):
     # Preserve supplementary Unicode characters from SDL text input.
     CXXFLAGS = ["-O2", "-std=c++17", "-DIMGUI_USE_WCHAR32", "-w", "-I", IMGUI, "-I", os.path.join(IMGUI, "backends")] + INCLUDES + sdl_cflags
     if WIN: CXXFLAGS += ["-D_FILE_OFFSET_BITS=64", "-include", os.path.join(RT, "platform", "win32_compat.h")]
+    if SW2:   # the C++ objects need the same target, or -z text rejects their relocations ("read-only segment has dynamic relocations")
+        CXXFLAGS += ["-mcpu=cortex-a78c+crypto", "-mtp=soft", "-fPIE", "-D__SWITCH__", "-D__SWITCH2__",
+                     "-include", os.path.join(RT, "platform", "switch", "switch_compat.h"),
+                     "-I", os.path.join(RT, "platform", "switch", "include")]
     imgui_srcs = [os.path.join(IMGUI, f) for f in ("imgui.cpp", "imgui_draw.cpp", "imgui_tables.cpp", "imgui_widgets.cpp", os.path.join("backends", "imgui_impl_sdl3.cpp"), os.path.join("backends", "imgui_impl_sdlgpu3.cpp"))] + [os.path.join(RT, "ui", "overlay.cpp")]
     # the touch card's input icons (third_party/kenney-prompts/prompts.png) as bytes overlay.cpp includes: a game's binary
     # carries them, wherever it runs from
@@ -258,15 +297,21 @@ def main(argv):
     elif WIN and os.path.isfile(os.path.join(WT, "ffmpeg", "lib", "libavcodec.a")):   # Windows: the toolchain's static H.264-only FFmpeg (runtime/platform/win/setup-toolchain.sh)
         AVCODEC = ["-DRECOMP_AVCODEC", "-I" + os.path.join(WT, "ffmpeg", "include"), os.path.join(WT, "ffmpeg", "lib", "libavcodec.a"), os.path.join(WT, "ffmpeg", "lib", "libavutil.a"), "-lole32", "-luser32", "-lbcrypt"]
     # libcurl: SceHttp (http.c) -- a game's HTTPS to its own (or a community) server; without it the HTTP calls stay stubs
-    CURL = ["-DRECOMP_CURL"] + out_of(["pkg-config", "--cflags", "--libs", "libcurl"]) if not WIN and not LT and not MT and pkg_exists("libcurl") else []   # (none in the Linux install's toolchain: stubs, as on Windows)
+    CURL = [] if SW2 else (["-DRECOMP_CURL"] + out_of(["pkg-config", "--cflags", "--libs", "libcurl"]) if not WIN and not LT and not MT and pkg_exists("libcurl") else [])   # (none in the Linux install's toolchain: stubs, as on Windows; on Switch 2 the host's pkg-config would hand a Linux libcurl.a to the cross linker)
     if MT: CURL = ["-DRECOMP_CURL", "-lcurl"]   # (macOS's own libcurl, its headers in the SDK)
     LIBS = ["-lm", "-lpthread", os.path.join(LT, "zlib", "lib", "libz.a") if LT else "-lz", "-ldl"]
+    if SW2:
+        # -specs=switch.specs brings libounce's linker script, -pie and --gc-sections; -lnx is libounce.
+        # zlib comes from devkitPro's Switch 1 portlibs (plain AArch64, same ABI).
+        LIBS = ["-L" + os.path.join(DKP, "portlibs", "switch", "lib"), "-L" + os.path.join(DKP, "libounce", "lib"),
+                "-specs=" + os.path.join(DKP, "libounce", "switch.specs").replace("\\", "/"),
+                "-lm", "-lpthread", "-lz", "-lnx"]
     if WIN: LIBS = ["-L" + os.path.join(WT, "zlib", "lib"), "-lz", "-lpthread", "-lwinmm", "-lws2_32", "-static", "-Wl,--error-limit=0"]   # (ws2_32: net.c's sockets)   # Windows: libc++, libunwind and winpthreads linked in -- only SDL3.dll ships beside the .exe
     # the game's RUN_ENV as the binary's defaults (vitarecomp build exports it; runtime/core/main.c builtin_env): no quotes or backslashes in it
     ENVDEF = [f'-DRECOMP_BUILTIN_ENV="{ENV["RECOMP_RUN_ENV"]}"'] if ENV.get("RECOMP_RUN_ENV") else []
     # the window's icon (window.c): the repository's assets/brand PNG, macOS's drawn on its own inset grid
     icon = os.path.join(ROOT, "assets", "brand", "png", "icon-" + ("macos-512" if DARWIN else "256") + ".png")
-    if not WIN and os.path.isfile(icon): ENVDEF.append(f'-DRECOMP_ICON="{icon}"')
+    if not WIN and not SW2 and os.path.isfile(icon): ENVDEF.append(f'-DRECOMP_ICON="{icon}"')
     # the guest addresses the game's hooks use for this build of it (vitarecomp: the pack's GAME_ADDRS; hooks.c game_addr)
     if ENV.get("RECOMP_GAME_ADDRS"): ENVDEF.append(f'-DRECOMP_GAME_ADDRS="{ENV["RECOMP_GAME_ADDRS"]}"')
     host = [part(f) for f in (
@@ -283,9 +328,19 @@ def main(argv):
         # Keep the compiler wrapper's command line short and preserve Windows paths and macro quotes.
         with tempfile.TemporaryDirectory(prefix="link-", dir=OBJ) as directory:
             response = os.path.join(directory, "host.rsp")
+            def rsp_quote(a):
+                # GCC's @file parsing treats a backslash as an escape, so a Windows path written there
+                # loses its separators (cc1: "C:UsersphoneDocuments..."). Every devkitPro tool accepts
+                # forward slashes, and with no backslashes left a quoted path is unambiguous.
+                a = a.replace("\\", "/")
+                return '"' + a + '"' if (" " in a or "\t" in a) else a
             with open(response, "w", encoding="utf-8", newline="\n") as f:
-                f.writelines(subprocess.list2cmdline([arg]) + "\n" for arg in link[1:])
-            r = subprocess.run([CC, "--rsp-quoting=windows", "@" + response])
+                if SW2:
+                    f.writelines(rsp_quote(arg) + "\n" for arg in link[1:])
+                else:
+                    f.writelines(subprocess.list2cmdline([arg]) + "\n" for arg in link[1:])
+            # (--rsp-quoting is clang's; devkitA64's GCC reads an @file without it)
+            r = subprocess.run([CC] + ([] if SW2 else ["--rsp-quoting=windows"]) + ["@" + response])
     else:
         r = subprocess.run(link)
     if r.returncode: return r.returncode
@@ -296,6 +351,18 @@ def main(argv):
             return
         tmp = dst + f".new{os.getpid()}"
         shutil.copyfile(src, tmp); os.replace(tmp, dst)
+    if SW2:
+        # the .nro: elf2nro wraps the ELF with an NACP (title/author/version, so two builds are
+        # distinguishable in hbmenu) and the icon. Beside the ELF, as the ELF itself is beside the game.
+        nacp = os.path.splitext(OUT)[0] + ".nacp"
+        tools = os.path.join(DKP, "tools", "bin")
+        r = subprocess.run([os.path.join(tools, "nacptool" + exe), "--create", "Phantasy Star Nova", "porting", "0.1.0", nacp])
+        if r.returncode: return r.returncode
+        nro = os.path.splitext(OUT)[0] + ".nro"
+        r = subprocess.run([os.path.join(tools, "elf2nro" + exe), OUT, nro,
+                            "--icon=" + os.path.join(DKP, "libounce", "default_icon.jpg"), "--nacp=" + nacp])
+        if r.returncode: return r.returncode
+        say(f"packed {nro}")
     if WIN: beside(os.path.join(SDLW, "bin", "SDL3.dll"))
     if LT: beside(os.path.join(LT, "SDL3", "lib", "libSDL3.so.0"))   # (what -rpath $ORIGIN finds)
     if MT: beside(os.path.join(MT, "SDL3", "lib", "libSDL3.0.dylib"))   # (what -rpath @executable_path finds)

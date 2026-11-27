@@ -146,3 +146,5 @@ void plat_random(void *buf, size_t n) {   /* the system's own generator (bcrypt.
 	LARGE_INTEGER t; QueryPerformanceCounter(&t);
 	for (size_t i = 0; i < n; i++) ((unsigned char *)buf)[i] = (unsigned char)(t.QuadPart >> (i % 56)) ^ (unsigned char)(GetTickCount() >> (i % 24));
 }
+
+void plat_exit(int rc) { exit(rc); }
