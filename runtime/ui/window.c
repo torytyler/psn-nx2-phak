@@ -952,6 +952,19 @@ void window_run(void *(*fn)(void *), void *arg) {
 	int scale = getenv("RECOMP_SCALE") ? atoi(getenv("RECOMP_SCALE")) : 1;
 	if (scale < 1) scale = 1;
 	{ const char *name = getenv("RECOMP_GAME_NAME"); win = SDL_CreateWindow(name && *name ? name : "Project Nativ", 960 * scale, 544 * scale, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY); }
+	if (!win) {
+		/* A NULL window used to be handed straight to SDL_ClaimWindowForGPUDevice and came back as
+		 * "Parameter 'window' is invalid" (SDL's CHECK_WINDOW_MAGIC), which names the symptom and not
+		 * the cause: on Horizon SDL_CreateWindow is refused by SDL_switchvideo.c (EGL, NWindow
+		 * dimensions or the GLES surface) and its own error string is the only place the reason
+		 * appears. Say it, then run without a window -- the GPU device and the guest do not need one,
+		 * and headless is a path this port already takes on purpose (RECOMP_HEADLESS). */
+		fprintf(stderr, "    window: SDL_CreateWindow FAILED: %s\n", SDL_GetError());
+		fprintf(stderr, "no window (%s): running headless\n", SDL_GetError());
+		{ extern void *gfx_gpu_create_device(void); if (SDL_Init(SDL_INIT_VIDEO)) gpu = gfx_gpu_create_device(); }
+		fn(arg);
+		return;
+	}
 	{	/* the app icon (assets/brand): the install's, as vitarecomp run names it (an AppImage's moves on every start), else
 		 * the one the build saw */
 		const char *ip = getenv("RECOMP_ICON");

@@ -412,7 +412,7 @@ void recomp_call_external(Cpu *c, uint32_t addr) {
 	if ((k <= nlog || (log_from && k >= log_from)) && log_frame_ok())
 		fprintf(stderr, "%6llu t%d %-40s %08x %08x %08x %08x lr %08x%s\n", (unsigned long long)k, my_last ? (int)(my_last - lasts) : -1,
 		        name, c->r[0], c->r[1], c->r[2], c->r[3], c->r[14], fn ? "" : "  (stub)");
-	if (k >= budget) { summary("budget reached"); exit(0); }
+	if (budget && k >= budget) { summary("budget reached"); exit(0); }   /* (RECOMP_BUDGET=0: no cap) */
 	pthread_mutex_unlock(&host_lock);
 	uint32_t a0 = c->r[0], a1 = c->r[1], a2 = c->r[2], a3 = c->r[3];
 	/* no implementation and no module export: the call returns 0 -- or, for the device/network
@@ -728,6 +728,9 @@ int main(int argc, char **argv) {
 		if (path[0]) settings_load_shared(path);
 	}
 	if (argc > 3) budget = strtoull(argv[3], 0, 0);
+	/* Horizon gives a .nro no command line, so the budget -- how many import calls a run may make before it
+	 * ends itself, which ends every Switch 2 run at 200,000 (~55 s) otherwise -- has to come from env.txt. */
+	if (getenv("RECOMP_BUDGET")) budget = strtoull(getenv("RECOMP_BUDGET"), 0, 0);
 	if (getenv("RECOMP_LOG")) nlog = strtoull(getenv("RECOMP_LOG"), 0, 0);
 	if (getenv("RECOMP_LOG_FROM")) log_from = strtoull(getenv("RECOMP_LOG_FROM"), 0, 0);   /* and every call from #n on */
 	recomp_mem = plat_reserve(1ull << 32);

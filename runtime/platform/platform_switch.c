@@ -62,6 +62,14 @@ __attribute__((constructor)) static void sw2_log_open(void)
 	fprintf(stderr, "[host] build %s %s, applet %d, %d cores, guest fs %s\n",
 	        __DATE__, __TIME__, (int)appletGetAppletType(), plat_cpu_count(),
 	        getenv("RECOMP_FS") ? getenv("RECOMP_FS") : "(none)");
+	/* Where the console goes when this program ends, set here and not only in plat_exit: a run that ends
+	 * through the import budget (main.c: exit(0)) or a crash never reaches plat_exit, leaves the loader's
+	 * next-load unset, and lands in hbmenu -- the SSH session that launched it never comes back, and the
+	 * log on the card cannot be fetched. Setting it before anything can fail makes every exit path hand
+	 * back to whatever SW2_NEXT_LOAD names (env.txt: the SSH server for the dev loop, hbmenu for a shipped
+	 * build). plat_exit still sets it: the loader clears it, and a second set is harmless. */
+	{ const char *next = getenv("SW2_NEXT_LOAD");
+	  if (next && *next && envHasNextLoad()) envSetNextLoad(next, next); }
 }
 
 void plat_exit(int rc)
