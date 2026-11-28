@@ -363,11 +363,14 @@ def main(argv):
         # distinguishable in hbmenu) and the icon. Beside the ELF, as the ELF itself is beside the game.
         nacp = os.path.splitext(OUT)[0] + ".nacp"
         tools = os.path.join(DKP, "tools", "bin")
-        r = subprocess.run([os.path.join(tools, "nacptool" + exe), "--create", "Phantasy Star Nova", "porting", "0.1.0", nacp])
+        r = subprocess.run([os.path.join(tools, "nacptool" + exe), "--create", "Phantasy Star Nova - nx2", "pko", "0.1.0", nacp])
         if r.returncode: return r.returncode
+        sw2_icon = ENV.get("RECOMP_SW2_ICON") or os.path.join(ROOT, "switch2", "icon.jpg")
+        if not os.path.isfile(sw2_icon):
+            sw2_icon = os.path.join(DKP, "libounce", "default_icon.jpg")
         nro = os.path.splitext(OUT)[0] + ".nro"
         r = subprocess.run([os.path.join(tools, "elf2nro" + exe), OUT, nro,
-                            "--icon=" + os.path.join(DKP, "libounce", "default_icon.jpg"), "--nacp=" + nacp])
+                            "--icon=" + sw2_icon, "--nacp=" + nacp])
         if r.returncode: return r.returncode
         say(f"packed {nro}")
     if WIN: beside(os.path.join(SDLW, "bin", "SDL3.dll"))

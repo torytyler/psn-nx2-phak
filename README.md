@@ -102,6 +102,13 @@ sdmc:/switch/psn-nx2/
 
 Launch `game_switch2.nro` through hbmenu under `kaiHEN` title takeover.
 
+### Optional: English Localization (Untested on Switch 2)
+
+The upstream repository includes an automated English localization pipeline (`packs/PCSG00351/english/`). This was **not** used or tested in this Switch 2 build, so expect rough edges if you enable it:
+
+1. Place your own copy of `glenthregular.ttf` (Glenth Regular) into `packs/PCSG00351/english/fonts/glenthregular.ttf` before step 1, or run `./.venv/Scripts/python.exe pipeline/vitarecomp.py localize PCSG00351` afterward.
+2. Copy the generated `dump/decrypted/PCSG00351/lang/` folder to `sdmc:/switch/psn-nx2/fs/lang/` on your SD card (alongside `fs/app0/`). You can also switch between English and Japanese in the **Game -> Language** menu.
+
 ## Controls
 
 - **Minus + Plus** (or **Home**): Open/close the `psn-nx2-phak` in-game menu
