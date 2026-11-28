@@ -81,6 +81,7 @@ static void setup(void) {
 	if (getenv("RECOMP_GPU_NO_TEX_WATCH") || !recomp_mem) return;
 	size_t ps = plat_page_size();
 	if (ps < 4096 || (ps & (ps - 1)) || ((uintptr_t)recomp_mem & (uintptr_t)(ps - 1))) return;
+	if (plat_protect(recomp_mem, ps, 1) != 0) return;   /* probe before allocating or reporting enabled (Horizon has no user-mode mprotect) */
 	shift = __builtin_ctzll((unsigned long long)ps);
 	uint32_t n = (uint32_t)((1ull << 32) >> shift);
 	size_t bytes = (size_t)n * (1 + 2 + 4);

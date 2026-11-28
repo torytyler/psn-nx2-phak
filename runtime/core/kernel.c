@@ -22,6 +22,7 @@
 #include <errno.h>
 #include <limits.h>
 #include <pthread.h>
+#include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -107,6 +108,8 @@ typedef struct Thread {
 	pthread_cond_t *fcv; int fgo, fexit; uint32_t fret_arg;   /* the handoff back from its fiber: fgo set and fret_arg its argOnReturn; fexit: the fiber ended the thread */
 	int cb_pending;              /* a callback it owns was notified (callbacks, below) */
 	pthread_mutex_t *wait_m; pthread_cond_t *wait_cv;   /* where it sleeps in a CB wait, for a notifier to wake it */
+	pthread_mutex_t *sleep_m; pthread_cond_t *sleep_cv; /* any wait/sleep, for kernel_shutdown to wake on exit */
+	const char *last_imp; uint32_t last_lr; uint64_t imp_seq, prev_imp_seq;
 	/* the run-slot scheduler (RECOMP_SCHED=vita, below). It belongs to the guest thread, not to a
 	 * host thread: a fiber's host thread runs as its thread, on the thread's slot */
 	int s_state, s_depth, s_slot;  /* S_NONE, S_RUN (holds slot s_slot), S_READY (in the wait list), S_BLOCKED (gave its slot up to sleep; s_depth: nested brackets), S_EVICTED (lost its slot to the timer while running on) */
@@ -121,8 +124,12 @@ static int nthreads;
 static Thread main_thread = { .uid = 0x40010003, .name = "main", .init_prio = 160, .prio = 160, .started = 1, .stack_size = 1u << 20 };
 static pthread_mutex_t klock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t kcond = PTHREAD_COND_INITIALIZER;   /* thread ends */
+static pthread_mutex_t cblock = PTHREAD_MUTEX_INITIALIZER;   /* a thread's cb_pending and its published sleep */
 static __thread uint32_t cur_tid = 0x40010003;              /* the main thread's */
 static __thread Thread *cur_thread;                         /* 0 on the main thread */
+int recomp_exiting;
+static int live_guest_threads;
+static __thread int is_guest_host_thread;
 int waitstats_on(void); uint64_t waitstats_now(void); void waitstats_begin(uint64_t t0); void waitstats_wait(uint64_t t0, uint64_t woken_at); void waitstats_sleep(uint64_t t0); void waitstats_name(const char *n);   /* (debug/waitstats.c) */
 #define SELF() (cur_thread ? cur_thread : &main_thread)
 uint32_t recomp_cur_tid(void) { return cur_tid; }           /* the calling host thread's guest uid (verify.c's RECOMP_WATCH_*) */
@@ -493,45 +500,116 @@ static void h_create_thread(Cpu *c) {   /* (name, entry, priority, stack size, a
 	fprintf(stderr, "    thread '%s' uid %#x entry %#x stack %#x prio %d affinity %#x\n", t->name, t->uid, t->entry, t->stack_size, t->prio, t->affinity);
 	RET(t->uid);
 }
+static pthread_mutex_t pool_lock = PTHREAD_MUTEX_INITIALIZER;
+typedef struct PoolWorker {
+	pthread_mutex_t m;
+	pthread_cond_t cv;
+	Thread *task;
+	struct PoolWorker *next_idle, *next_all;
+} PoolWorker;
+static PoolWorker *pool_idle, *pool_all;
+static int live_host_workers;
+static __thread jmp_buf *exit_jmp;
+static __thread uint32_t exit_status;
+
 static void thread_done(Thread *t, uint32_t status) {
 	sched_thread_exit(t);
 	pthread_mutex_lock(&klock);
+	int was = t->done;
 	t->status = status; t->done = 1;
 	pthread_cond_broadcast(&kcond);
 	pthread_mutex_unlock(&klock);
+	if (!was) __atomic_sub_fetch(&live_guest_threads, 1, __ATOMIC_ACQ_REL);
 }
 static void *thread_main(void *p) {
-	Thread *t = p;
-	{	/* the guest thread's name on the host thread: profilers, samplers and /proc show it (15 chars on Linux) */
-		char nm[16]; snprintf(nm, sizeof nm, "%s", t->name);
+	PoolWorker *w = calloc(1, sizeof *w);
+	pthread_mutex_init(&w->m, 0);
+	pthread_cond_init(&w->cv, 0);
+	w->task = (Thread *)p;
+	__atomic_add_fetch(&live_host_workers, 1, __ATOMIC_ACQ_REL);
+	pthread_mutex_lock(&pool_lock);
+	w->next_all = pool_all; pool_all = w;
+	pthread_mutex_unlock(&pool_lock);
+	for (;;) {
+		Thread *t;
+		pthread_mutex_lock(&w->m);
+		while (!w->task && !__atomic_load_n(&recomp_exiting, __ATOMIC_ACQUIRE))
+			pthread_cond_wait(&w->cv, &w->m);
+		t = w->task;
+		w->task = 0;
+		pthread_mutex_unlock(&w->m);
+		if (!t) break;
+
+		is_guest_host_thread = 1;
+		{	/* reset per-thread host state when reusing a pooled worker */
+			extern void display_thread_reset(void);
+			extern __thread int recomp_excl_valid;
+			display_thread_reset();
+			recomp_excl_valid = 0;
+		}
+		{	/* the guest thread's name on the host thread: profilers, samplers and /proc show it (15 chars on Linux) */
+			char nm[16]; snprintf(nm, sizeof nm, "%s", t->name);
 #ifdef __APPLE__
-		pthread_setname_np(nm);
+			pthread_setname_np(nm);
 #else
-		pthread_setname_np(pthread_self(), nm);
+			pthread_setname_np(pthread_self(), nm);
 #endif
-		if (waitstats_on()) waitstats_name(t->name);
+			if (waitstats_on()) waitstats_name(t->name);
+		}
+		recomp_runfast();   /* FPCR is per host thread */
+		cur_tid = t->uid; cur_thread = t;
+		extern uint32_t tls_block(void);
+		recomp_tpidruro = tls_block();
+		jmp_buf jb;
+		exit_jmp = &jb;
+		if (!setjmp(jb)) {
+			extern GuestFn guest_lookup(uint32_t a);
+			GuestFn f = guest_lookup(t->entry & ~1u);
+			sched_thread_start(t);   /* admitted by its starter (spawn): runs once it has a slot */
+			if (f) {
+				thread_event(t->cpu, t, 4);
+				f(t->cpu);
+				thread_event(t->cpu, t, 8);
+			} else fprintf(stderr, "thread '%s': entry %#x is not recompiled code\n", t->name, t->entry);
+			thread_done(t, t->cpu->r[0]);
+		} else {
+			thread_event(t->cpu, t, 8);
+			thread_done(t, exit_status);
+		}
+		exit_jmp = 0;
+		cur_thread = 0; cur_tid = 0x40010003;
+		is_guest_host_thread = 0;
+		if (__atomic_load_n(&recomp_exiting, __ATOMIC_ACQUIRE)) break;
+		pthread_mutex_lock(&pool_lock);
+		w->next_idle = pool_idle; pool_idle = w;
+		pthread_mutex_unlock(&pool_lock);
 	}
-	recomp_runfast();   /* FPCR is per host thread */
-	cur_tid = t->uid; cur_thread = t;
-	extern uint32_t tls_block(void);
-	recomp_tpidruro = tls_block();
-	extern GuestFn guest_lookup(uint32_t a);
-	GuestFn f = guest_lookup(t->entry & ~1u);
-	sched_thread_start(t);   /* admitted by its starter (spawn): runs once it has a slot */
-	if (f) {
-		thread_event(t->cpu, t, 4);
-		f(t->cpu);
-		thread_event(t->cpu, t, 8);
-	} else fprintf(stderr, "thread '%s': entry %#x is not recompiled code\n", t->name, t->entry);
-	thread_done(t, t->cpu->r[0]);
+	__atomic_sub_fetch(&live_host_workers, 1, __ATOMIC_ACQ_REL);
 	return 0;
 }
 static void spawn(Thread *t, Cpu *n) {
 	t->cpu = n; t->started = 1;
-	pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 16u << 20);   /* host stack: recompiled frames are big */
-	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);   /* nobody joins: WaitThreadEnd uses kcond */
 	sched_admit(t);
-	pthread_create(&t->th, &at, thread_main, t);
+	__atomic_add_fetch(&live_guest_threads, 1, __ATOMIC_ACQ_REL);
+	pthread_mutex_lock(&pool_lock);
+	PoolWorker *w = pool_idle;
+	if (w) pool_idle = w->next_idle;
+	pthread_mutex_unlock(&pool_lock);
+	if (w) {
+		pthread_mutex_lock(&w->m);
+		w->task = t;
+		pthread_cond_signal(&w->cv);
+		pthread_mutex_unlock(&w->m);
+		return;
+	}
+	pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 4u << 20);   /* 4 MiB host stack (guest uses its own arena stack) */
+	pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);   /* pooled via pool_idle; WaitThreadEnd uses kcond */
+	int rc = pthread_create(&t->th, &at, thread_main, t);
+	pthread_attr_destroy(&at);
+	if (rc) {
+		__atomic_sub_fetch(&live_guest_threads, 1, __ATOMIC_ACQ_REL);
+		fprintf(stderr, "    kernel: pthread_create FAILED for '%s' uid %#x (err %d)\n", t->name, t->uid, rc);
+	}
 }
 static void h_start_thread(Cpu *c) {   /* (uid, arg size, arg block): the block is copied to the new stack */
 	Thread *t = thread_of(A0);
@@ -567,12 +645,84 @@ uint32_t kernel_run_thread(const char *name, uint32_t entry) {
 	if (b) sched_block_end();
 	return t->status;
 }
+void kernel_note_import(const char *name, uint32_t lr) {
+	Thread *t = SELF();
+	t->last_imp = name;
+	t->last_lr = lr;
+	t->imp_seq++;
+}
+void kernel_dump_live_threads(void) {
+	pthread_mutex_lock(&klock);
+	int nt = nthreads;
+	pthread_mutex_unlock(&klock);
+	fprintf(stderr, "    [hang-diag] live guest threads (%d total created):\n", nt);
+	for (int i = -1; i < nt; i++) {
+		Thread *t = i < 0 ? &main_thread : &threads[i];
+		if (i >= 0 && (!t->started || t->done || t->deleted)) continue;
+		uint64_t seq = t->imp_seq, delta = seq - t->prev_imp_seq;
+		t->prev_imp_seq = seq;
+		fprintf(stderr, "      uid %#x %-24s prio %3d wait(%u,%#x) d_imp %8llu last %s @ %#x\n",
+		        t->uid, t->name, t->prio, t->wait_type, t->wait_id, (unsigned long long)delta,
+		        t->last_imp ? t->last_imp : "(none)", t->last_lr);
+	}
+}
 static void fiber_thread_exits(void);   /* below: a fiber ending its thread releases the thread's host thread too */
+void kernel_guest_mark(void) {
+	if (!is_guest_host_thread) { is_guest_host_thread = 1; __atomic_add_fetch(&live_guest_threads, 1, __ATOMIC_ACQ_REL); }
+}
+void kernel_guest_unmark(void) {
+	if (is_guest_host_thread) { is_guest_host_thread = 0; __atomic_sub_fetch(&live_guest_threads, 1, __ATOMIC_ACQ_REL); }
+}
+void kernel_exit_now(void) {
+	if (!is_guest_host_thread) return;
+	fiber_thread_exits();
+	if (cur_thread) {
+		thread_done(cur_thread, 0);
+		__atomic_sub_fetch(&live_host_workers, 1, __ATOMIC_ACQ_REL);
+	} else kernel_guest_unmark();
+	pthread_exit(0);
+}
+void kernel_shutdown(void) {
+	if (__atomic_exchange_n(&recomp_exiting, 1, __ATOMIC_ACQ_REL)) return;
+	for (int iter = 0; iter < 40; iter++) {
+		if (__atomic_load_n(&live_guest_threads, __ATOMIC_ACQUIRE) <= 0 &&
+		    __atomic_load_n(&live_host_workers, __ATOMIC_ACQUIRE) <= 0) break;
+		pthread_mutex_lock(&klock);
+		pthread_cond_broadcast(&kcond);
+		int nt = nthreads;
+		pthread_mutex_unlock(&klock);
+		pthread_mutex_lock(&pool_lock);
+		for (PoolWorker *pw = pool_all; pw; pw = pw->next_all) {
+			pthread_mutex_lock(&pw->m);
+			pthread_cond_broadcast(&pw->cv);
+			pthread_mutex_unlock(&pw->m);
+		}
+		pthread_mutex_unlock(&pool_lock);
+		struct { pthread_mutex_t *m; pthread_cond_t *cv; } w[MAX_THREADS + 1];
+		int nw = 0;
+		pthread_mutex_lock(&cblock);
+		if (main_thread.sleep_m && main_thread.sleep_cv) { w[nw].m = main_thread.sleep_m; w[nw].cv = main_thread.sleep_cv; nw++; }
+		for (int i = 0; i < nt && nw < MAX_THREADS + 1; i++) {
+			if (threads[i].sleep_m && threads[i].sleep_cv) { w[nw].m = threads[i].sleep_m; w[nw].cv = threads[i].sleep_cv; nw++; }
+		}
+		pthread_mutex_unlock(&cblock);
+		for (int i = 0; i < nw; i++) {
+			pthread_mutex_lock(w[i].m);
+			pthread_cond_broadcast(w[i].cv);
+			pthread_mutex_unlock(w[i].m);
+		}
+		plat_sleep_ns(10000000ull);
+	}
+}
 static void h_exit_thread(Cpu *c) {
 	Thread *t = cur_thread;
 	fiber_thread_exits();
 	if (!t) { fprintf(stderr, "main thread exited (%#x)\n", A0); exit(0); }
 	uint32_t status = A0;
+	if (exit_jmp && !__atomic_load_n(&recomp_exiting, __ATOMIC_ACQUIRE)) {
+		exit_status = status;
+		longjmp(*exit_jmp, 1);
+	}
 	thread_event(c, t, 8);
 	thread_done(t, status);
 	pthread_exit(0);
@@ -590,10 +740,12 @@ static void h_delete_thread(Cpu *c) {
  * here the waiter leaves the queue and the operation starts over (E_CB_RETRY, see cb_call), as the
  * kernel's re-check after a callback does. Inside a callback a CB wait is a plain wait (no nesting). */
 static __thread int cb_wait, in_callbacks;
-static pthread_mutex_t cblock = PTHREAD_MUTEX_INITIALIZER;   /* a thread's cb_pending and its published sleep */
 static Thread *cb_thread(void) { return cb_wait && !in_callbacks ? SELF() : 0; }
 static void cb_publish(Thread *t, pthread_mutex_t *m, pthread_cond_t *cv) {   /* o->m held by the caller: cblock is a leaf for the waiter */
 	pthread_mutex_lock(&cblock); t->wait_m = m; t->wait_cv = cv; pthread_mutex_unlock(&cblock);
+}
+static void sleep_publish(Thread *t, pthread_mutex_t *m, pthread_cond_t *cv) {
+	pthread_mutex_lock(&cblock); t->sleep_m = m; t->sleep_cv = cv; pthread_mutex_unlock(&cblock);
 }
 static int cb_pending(Thread *t) { return __atomic_load_n(&t->cb_pending, __ATOMIC_ACQUIRE); }
 /* a wait's deadline from the guest's *timeout (microseconds; 0 pointer: forever); on return the
@@ -618,18 +770,22 @@ static void h_wait_thread_end(Cpu *c) {   /* (uid, *status, *timeout) -> 0, the 
 	struct timespec ts; int timed = deadline(A2, &ts);
 	thread_waits(9, A0);
 	Thread *me = cb_thread();   /* WaitThreadEndCB: a notified callback interrupts (kcond is broadcast by the notifier) */
+	Thread *wt = SELF();
 	pthread_mutex_lock(&klock);
 	if (me) cb_publish(me, &klock, &kcond);
+	sleep_publish(wt, &klock, &kcond);
 	int b = 0;   /* the slot is given up only if it actually sleeps, and taken back once klock is released */
-	while (!t->done && !(me && cb_pending(me))) {
+	while (!t->done && !(me && cb_pending(me)) && !__atomic_load_n(&recomp_exiting, __ATOMIC_ACQUIRE)) {
 		if (!b) b = sched_block_begin();
 		if (timed ? pthread_cond_timedwait(&kcond, &klock, &ts) == ETIMEDOUT : pthread_cond_wait(&kcond, &klock) != 0) break;
 	}
+	sleep_publish(wt, 0, 0);
 	if (me) cb_publish(me, 0, 0);
 	int done = t->done;
 	pthread_mutex_unlock(&klock);
 	thread_waits(0, 0);
 	if (b) sched_block_end();
+	if (__atomic_load_n(&recomp_exiting, __ATOMIC_ACQUIRE)) kernel_exit_now();
 	if (!done && me && cb_pending(me)) { timeout_left(A2, timed, &ts); RET(E_CB_RETRY); return; }
 	if (!done) { if (A2) WR32(A2, 0); RET(E_WAIT_TIMEOUT); return; }
 	timeout_left(A2, timed, &ts);
@@ -645,15 +801,21 @@ static void h_thread_exit_status(Cpu *c) {
 }
 static void h_delay(Cpu *c) {
 	uint32_t us = A0 ? A0 : 1;
-	struct timespec ts = { us / 1000000, (us % 1000000) * 1000 };
+	uint64_t left_ns = (uint64_t)us * 1000ull;
 	thread_waits(2, 0);
 	int b = sched_block_begin();
 	const uint64_t ws_t0 = waitstats_on() ? waitstats_now() : 0;
 	if (ws_t0) waitstats_begin(ws_t0);
-	while (nanosleep(&ts, &ts) && errno == EINTR) ;
+	while (left_ns && !__atomic_load_n(&recomp_exiting, __ATOMIC_ACQUIRE)) {
+		uint64_t slice = left_ns > 50000000ull ? 50000000ull : left_ns;
+		struct timespec ts = { (time_t)(slice / 1000000000ull), (long)(slice % 1000000000ull) };
+		while (nanosleep(&ts, &ts) && errno == EINTR && !__atomic_load_n(&recomp_exiting, __ATOMIC_ACQUIRE)) ;
+		left_ns -= slice;
+	}
 	if (ws_t0) waitstats_sleep(ws_t0);
 	thread_waits(0, 0);
 	if (b) sched_block_end();
+	if (__atomic_load_n(&recomp_exiting, __ATOMIC_ACQUIRE)) kernel_exit_now();
 	guest_time_slept(us);
 	RET(0);
 }
@@ -888,20 +1050,22 @@ static uint32_t wait_on(Obj *o, Waiter *w, uint32_t timeout_p, uint32_t edelete,
 	w->tid = cur_tid; w->prio = cur_prio(); w->cv = wait_cv();
 	enqueue(o, w);
 	thread_waits(wait_type, o->uid);
-	Thread *t = cb_thread();
+	Thread *t = cb_thread(), *wt = SELF();
 	if (t) cb_publish(t, &o->m, w->cv);
+	sleep_publish(wt, &o->m, w->cv);
 	int b = 0;
-	if (wait_spin_us() && !w->woken && !o->deleted && !(t && cb_pending(t))) {   /* (the spin: o->m let go, the wake seen without a sleep) */
+	if (wait_spin_us() && !w->woken && !o->deleted && !(t && cb_pending(t)) && !__atomic_load_n(&recomp_exiting, __ATOMIC_ACQUIRE)) {   /* (the spin: o->m let go, the wake seen without a sleep) */
 		pthread_mutex_unlock(&o->m);
 		const uint64_t until = spin_now_ns() + (uint64_t)wait_spin_us() * 1000;
-		for (int k = 0; !__atomic_load_n(&w->woken, __ATOMIC_ACQUIRE) && !__atomic_load_n(&o->deleted, __ATOMIC_RELAXED); k++) { cpu_relax(); if ((k & 15) == 15 && spin_now_ns() >= until) break; }
+		for (int k = 0; !__atomic_load_n(&w->woken, __ATOMIC_ACQUIRE) && !__atomic_load_n(&o->deleted, __ATOMIC_RELAXED) && !__atomic_load_n(&recomp_exiting, __ATOMIC_RELAXED); k++) { cpu_relax(); if ((k & 15) == 15 && spin_now_ns() >= until) break; }
 		pthread_mutex_lock(&o->m);
 	}
-	while (!w->woken && !o->deleted && !(t && cb_pending(t))) {
+	while (!w->woken && !o->deleted && !(t && cb_pending(t)) && !__atomic_load_n(&recomp_exiting, __ATOMIC_ACQUIRE)) {
 		if (!b) b = sched_block_begin();   /* the slot goes before the first sleep (o->m held: giving it up never waits) */
 		if (!timed) pthread_cond_wait(w->cv, &o->m);
 		else if (pthread_cond_timedwait(w->cv, &o->m, &ts) == ETIMEDOUT) break;
 	}
+	sleep_publish(wt, 0, 0);
 	if (t) cb_publish(t, 0, 0);
 	thread_waits(0, 0);
 	if (ws_t0) waitstats_wait(ws_t0, w->woken ? w->wake_ns : 0);
@@ -909,6 +1073,11 @@ static uint32_t wait_on(Obj *o, Waiter *w, uint32_t timeout_p, uint32_t edelete,
 		pthread_mutex_unlock(&o->m);
 		sched_block_end();
 		pthread_mutex_lock(&o->m);
+	}
+	if (__atomic_load_n(&recomp_exiting, __ATOMIC_ACQUIRE)) {
+		if (!w->woken) dequeue(o, w);
+		pthread_mutex_unlock(&o->m);
+		kernel_exit_now();
 	}
 	if (w->woken) { timeout_left(timeout_p, timed, &ts); return w->result; }   /* a wake that raced the timeout counts as a wake */
 	dequeue(o, w);
@@ -1420,6 +1589,7 @@ void kernel_cb_sleep(Cpu *c, uint64_t until_us) {
 			                                          * sleeper queue for a slot just to read the clock (review, 2026-11-19) */
 			int b = sched_block_begin(), pending = 0;
 			for (;;) {
+				if (__atomic_load_n(&recomp_exiting, __ATOMIC_ACQUIRE)) break;
 				pthread_mutex_lock(&cblock); pending = cb_pending(t); pthread_mutex_unlock(&cblock);
 				if (pending) break;
 				now = mono_us(); if (until_us <= now) break;
@@ -1427,6 +1597,7 @@ void kernel_cb_sleep(Cpu *c, uint64_t until_us) {
 				plat_sleep_ns((left > 1250 ? 1000 : left > 250 ? 250 : left) * 1000u);
 			}
 			if (b) sched_block_end();
+			if (__atomic_load_n(&recomp_exiting, __ATOMIC_ACQUIRE)) kernel_exit_now();
 			if (pending) { run_callbacks(c); continue; }
 			break;
 		}
@@ -1437,12 +1608,15 @@ void kernel_cb_sleep(Cpu *c, uint64_t until_us) {
 		pthread_cond_t *cv = wait_cv();
 		pthread_mutex_lock(&cblock);
 		t->wait_m = &cblock; t->wait_cv = cv;
+		t->sleep_m = &cblock; t->sleep_cv = cv;
 		int b = cb_pending(t) ? 0 : sched_block_begin();
-		while (!cb_pending(t) && pthread_cond_timedwait(cv, &cblock, &ts) != ETIMEDOUT) ;
+		while (!cb_pending(t) && !__atomic_load_n(&recomp_exiting, __ATOMIC_ACQUIRE) && pthread_cond_timedwait(cv, &cblock, &ts) != ETIMEDOUT) ;
+		t->sleep_m = 0; t->sleep_cv = 0;
 		t->wait_m = 0; t->wait_cv = 0;
 		int pending = cb_pending(t);
 		pthread_mutex_unlock(&cblock);
 		if (b) sched_block_end();   /* the callbacks are guest code: they run on a slot */
+		if (__atomic_load_n(&recomp_exiting, __ATOMIC_ACQUIRE)) kernel_exit_now();
 		if (pending) run_callbacks(c);
 	}
 	if (ws_t0) waitstats_sleep(ws_t0);

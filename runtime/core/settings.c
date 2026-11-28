@@ -128,11 +128,16 @@ static void save_layer(int layer, const char *header) {
 	if (!f) return;
 	fprintf(f, "%s\n", header);
 	for (int j = 0; j < m.n; j++) fprintf(f, "%s = %s\n", m.key[j], m.val[j]);
-	if (fclose(f) == 0) rename(tmp, file[layer]);   /* whole or not at all */
+	if (fclose(f) == 0) {
+#ifdef __SWITCH__
+		remove(file[layer]);   /* Horizon fsdev rename fails if destination already exists */
+#endif
+		rename(tmp, file[layer]);   /* whole or not at all */
+	}
 }
 void settings_save(void) {
 	pthread_mutex_lock(&mx);
 	save_layer(GAME, "# vitarecomp settings for this game: its own options, and where it differs from the shared settings (runtime/core/settings.h)");
-	save_layer(SHARED, "# Project Nativ's settings for every game (the launcher's Settings, and each game's menu; runtime/core/settings.h)");
+	save_layer(SHARED, "# psn-nx2-phak settings (runtime/core/settings.h)");
 	pthread_mutex_unlock(&mx);
 }

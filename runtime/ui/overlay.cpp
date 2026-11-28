@@ -511,7 +511,7 @@ static void page_game(void) {
 		if (ui::segmented(names, 3, &v)) { settings_set_int("controller_layout", v); settings_save(); }
 	}
 	if (game_option("online")) {
-		ui::row("Play online", "The game's online modes with other Project Nativ players, on your network and over the internet. They see your online name and your computer's IP address, as in any peer-to-peer game. Applies the next time the game starts.");
+		ui::row("Play online", "The game's online modes with other psn-nx2-phak players, on your network and over the internet. They see your online name and your console's IP address, as in any peer-to-peer game. Applies the next time the game starts.");
 		if (net_online_needs()) { char t[128]; snprintf(t, sizeof t, "Needs update %s: this copy is another version, and rooms only match their own. Add the update in the launcher.", net_online_needs()); ImGui::TextWrapped("%s", t); }
 		else { bool on = settings_int("online", 1) != 0; if (ui::toggle("online", &on)) { settings_set_int("online", on ? 1 : 0); settings_save(); } }
 		if (net_online()) {   /* how it stands (status.c), every half second */
@@ -640,15 +640,20 @@ static void page_help(void) {
 	reference_table("shortcuts", shortcuts_count, shortcuts_row);
 	section_label("About");
 	{	ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * 0.2f));
-		ImVec2 p = ImGui::GetCursorScreenPos(); const float h = ImGui::GetFontSize() * 1.5f;
-		ImGui::Dummy(ImVec2(ui::wordmark(ImGui::GetWindowDrawList(), p, h), h));
+		ui::heading("psn-nx2-phak", ImGui::GetFontSize() * 1.45f);
+		ImGui::SameLine();
+		ui::chip("Switch 2", ui::accent);
 	}
-	ImGui::TextWrapped("Project Nativ: this PS Vita game, statically recompiled to native code, running on this computer's own CPU and GPU.");
+	ImGui::TextWrapped("psn-nx2-phak: Phantasy Star Nova Recomp - Switch 2 (by phak), based on a fork of Project Nativ.");
 	const char *title = std::getenv("RECOMP_TITLE");
 	int v = SDL_GetVersion();
-	ImGui::TextDisabled("%s  ·  Dear ImGui %s  ·  SDL %d.%d.%d", title && *title ? title : "unknown title", IMGUI_VERSION, SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v), SDL_VERSIONNUM_MICRO(v));
+	ImGui::TextDisabled("%s  ·  Dear ImGui %s  ·  SDL %d.%d.%d", title && *title ? title : "PCSG00351", IMGUI_VERSION, SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v), SDL_VERSIONNUM_MICRO(v));
 	ImGui::Dummy(ImVec2(0, ImGui::GetFontSize() * 0.3f));
+#ifdef __SWITCH2__
+	ui::muted_wrapped("This menu: Minus + Plus together (or Home); the game pauses while it's up.");
+#else
 	ui::muted_wrapped("The menu bar: move the mouse to the top edge of the window (or tap the tab there). This menu: F10, or the PS button; the game pauses while it's up.");
+#endif
 }
 
 /* ---- the Saves page (save_backups.c has the why): copies of the game's own save, kept outside the game, to get back to
@@ -783,7 +788,7 @@ static void build_ui(void) {
 	/* Reserve a column for Resume so a long title can wrap. */
 	const char *name = std::getenv("RECOMP_GAME_NAME");
 	if (!name || !*name) name = nova_title() ? "Phantasy Star Nova" : std::getenv("RECOMP_TITLE");
-	if (!name || !*name) name = "Project Nativ";
+	if (!name || !*name) name = "psn-nx2-phak";
 	if (ImGui::BeginTable("header", 2, ImGuiTableFlags_NoPadOuterX)) {
 		ImGui::TableSetupColumn("title", ImGuiTableColumnFlags_WidthStretch);
 		ImGui::TableSetupColumn("resume", ImGuiTableColumnFlags_WidthFixed, em * 7);
@@ -792,7 +797,7 @@ static void build_ui(void) {
 		ImGui::TextWrapped("%s", name);
 		ImGui::PopFont();
 		ui::dot(ui::accent);
-		ImGui::TextDisabled("Paused");
+		ImGui::TextDisabled("psn-nx2-phak  ·  Paused");
 		ImGui::TableNextColumn();
 		if (ui::primary_button("Resume", ImVec2(-FLT_MIN, 0))) overlay_close();
 		ImGui::EndTable();
@@ -1577,7 +1582,11 @@ static void build_closed(void) {
 			g_toast_checked = true;
 			if (!settings_has("touch_intro_shown")) {   /* the player's first game: the touch card first (it says where the menu is too) */
 				g_intro = true; settings_set_int("menu_hint_shown", 1); settings_save(); g_paused = true; apply_pause();
+#ifdef __SWITCH2__
+			} else if (!settings_has("menu_hint_shown")) { g_toast_until = t + TOAST_S; overlay_toast_titled("Menu", "Press [Minus+Plus] or [Home] for psn-nx2-phak menu", TOAST_S); settings_set_int("menu_hint_shown", 1); settings_save(); }
+#else
 			} else if (!settings_has("menu_hint_shown")) { g_toast_until = t + TOAST_S; overlay_toast_titled("Menu", "Move the mouse to the top, or press [F10] or the PS button", TOAST_S); settings_set_int("menu_hint_shown", 1); settings_save(); }
+#endif
 		}
 		const ImVec2 m = io.MousePos;
 		const bool inside = ImGui::IsMousePosValid(&m) && m.x >= 0 && m.x < w && m.y >= 0 && m.y < hgt;   /* (focused but outside the window, e.g. on the title bar: the backend reports a position there too) */
@@ -1856,7 +1865,11 @@ static void build_intro(void) {
 	ImGui::Dummy(ImVec2(0, em * 0.2f));
 	if (g_intro_done < 0) { ImGui::PushStyleColor(ImGuiCol_Text, ui::accent); ImGui::TextUnformatted("Try it now to continue."); ImGui::PopStyleColor(); }
 	else ImGui::TextUnformatted("Back to the game.");
+#ifdef __SWITCH2__
+	ui::muted_wrapped("Minus+Plus opens the psn-nx2-phak menu, with every control.");
+#else
 	ui::muted_wrapped("F10 opens the menu, with every control. Esc skips this.");
+#endif
 	ImGui::End();
 	ImGui::PopStyleVar();
 }
@@ -1897,7 +1910,8 @@ static void build_boot(void) {
 	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 1.4f, em * 1.2f));
 	ImGui::Begin("##bootcard", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
 	const char *game = std::getenv("RECOMP_GAME_NAME");
-	ui::heading(game && *game ? game : "Project Nativ", em * 1.35f);
+	ui::heading(game && *game ? game : "psn-nx2-phak", em * 1.35f);
+	ImGui::TextDisabled("psn-nx2-phak  ·  Switch 2");
 	ImGui::TextWrapped("Starting up on the console. Nothing has been drawn yet: this card is what the port shows meanwhile, so a slow start is not mistaken for a hang.");
 	if (ps == 1 && total > 0) {
 		char b[128];

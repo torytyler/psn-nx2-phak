@@ -282,7 +282,19 @@ static void put_stat(uint32_t st, struct stat *s) {
 }
 static void h_io_getstat(Cpu *c) {
 	char hp[1024]; struct stat s; host_path(A0, hp, sizeof hp);
-	if (stat(hp, &s) < 0) { int e = errno; fprintf(stderr, "    stat %s (not found)\n", (char *)G(A0)); RET(sce_err(e)); return; }
+	if (stat(hp, &s) < 0) {
+		int e = errno;
+		const char *gp = (char *)G(A0);
+		static int addcont_missed;
+		if (!strncasecmp(gp, "addcont0:", 9)) {
+			if (addcont_missed < 3 || getenv("RECOMP_LOG_IO")) fprintf(stderr, "    stat %s (not found)\n", gp);
+			else if (addcont_missed == 3) fprintf(stderr, "    stat addcont0:... (further missing DLCs suppressed)\n");
+			addcont_missed++;
+		} else {
+			fprintf(stderr, "    stat %s (not found)\n", gp);
+		}
+		RET(sce_err(e)); return;
+	}
 	put_stat(A1, &s); RET(0);
 }
 static void h_io_getstat_fd(Cpu *c) {

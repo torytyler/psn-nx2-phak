@@ -951,7 +951,7 @@ void window_run(void *(*fn)(void *), void *arg) {
 	}
 	int scale = getenv("RECOMP_SCALE") ? atoi(getenv("RECOMP_SCALE")) : 1;
 	if (scale < 1) scale = 1;
-	{ const char *name = getenv("RECOMP_GAME_NAME"); win = SDL_CreateWindow(name && *name ? name : "Project Nativ", 960 * scale, 544 * scale, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY); }
+	{ const char *name = getenv("RECOMP_GAME_NAME"); win = SDL_CreateWindow(name && *name ? name : "psn-nx2-phak", 960 * scale, 544 * scale, SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY); }
 	if (!win) {
 		/* A NULL window used to be handed straight to SDL_ClaimWindowForGPUDevice and came back as
 		 * "Parameter 'window' is invalid" (SDL's CHECK_WINDOW_MAGIC), which names the symptom and not
@@ -1020,7 +1020,8 @@ void window_run(void *(*fn)(void *), void *arg) {
 	if (settings_int("fullscreen", 0)) SDL_SetWindowFullscreen(win, true);
 	if (gpu) {
 		SDL_GPUTextureFormat fmt = SDL_GetGPUSwapchainTextureFormat(gpu, win);
-		fprintf(stderr, "    window: swapchain texture format %d%s\n", (int)fmt,
+		int pxw = 0, pxh = 0; SDL_GetWindowSizeInPixels(win, &pxw, &pxh);
+		fprintf(stderr, "    window: size %dx%d, swapchain texture format %d%s\n", pxw, pxh, (int)fmt,
 		        fmt == SDL_GPU_TEXTUREFORMAT_INVALID ? " INVALID (no swapchain: see the claim line above)" : "");
 		if (fmt == SDL_GPU_TEXTUREFORMAT_INVALID) {
 			/* An invalid format is a debug assertion inside ImGui's SDL_GPU backend. Letting it end the process
@@ -1038,7 +1039,7 @@ void window_run(void *(*fn)(void *), void *arg) {
 	active = 1;
 	Game g = {fn, arg};
 	pthread_t t;
-	pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 64u << 20);
+	pthread_attr_t at; pthread_attr_init(&at); pthread_attr_setstacksize(&at, 8u << 20);
 	pthread_create(&t, &at, game_main, &g);
 	for (;;) {
 		SDL_Event e;
@@ -1450,11 +1451,19 @@ void window_run(void *(*fn)(void *), void *arg) {
 			was_open = open;
 		}
 		if (__atomic_load_n(&recomp_budget_hit, __ATOMIC_ACQUIRE)) {   /* main.c: the import budget is spent. End on this thread, not the guest's: plat_exit is the teardown libnx expects */
-			extern void host_summary(const char *why); extern void gfx_gpu_quit(void);
-			host_summary("budget reached"); gfx_gpu_quit();
+			extern void kernel_shutdown(void); extern void host_summary(const char *why); extern void gfx_gpu_quit(void);
+			host_summary("budget reached"); kernel_shutdown(); gfx_gpu_quit();
 			extern void plat_exit(int rc) __attribute__((noreturn)); plat_exit(0);
 		}
-		if (overlay_wants_quit()) { extern void host_summary(const char *why); extern void gfx_gpu_quit(void); host_summary("window closed"); gfx_gpu_quit(); _exit(0); }
+		if (overlay_wants_quit()) {
+			extern void kernel_shutdown(void); extern void host_summary(const char *why); extern void gfx_gpu_quit(void);
+			host_summary("window closed"); kernel_shutdown(); gfx_gpu_quit();
+#ifdef __SWITCH2__
+			extern void plat_exit(int rc) __attribute__((noreturn)); plat_exit(0);
+#else
+			_exit(0);
+#endif
+		}
 		if (overlay_wants_capture()) { extern void gfxcap_request(void); gfxcap_request(); fprintf(stderr, "capture requested (overlay)\n"); }
 
 

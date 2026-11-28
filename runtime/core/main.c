@@ -89,6 +89,7 @@ static int nlasts;
 static __thread Last *my_last;
 static void summary_threads(void) {
 	fprintf(stderr, "== threads: last import call\n");
+	if (!nlasts) { extern void kernel_dump_live_threads(void); kernel_dump_live_threads(); }
 	for (int i = 0; i < nlasts; i++)
 		fprintf(stderr, "  thread %d: %llu calls, last #%llu %s(%#x, %#x) from %#x\n", i, (unsigned long long)lasts[i].n,
 		        (unsigned long long)lasts[i].at, lasts[i].name, lasts[i].r0, lasts[i].r1, lasts[i].lr);
@@ -219,23 +220,47 @@ static int host_preferred(const char *n) {
 }
 
 #define RESOLVE_SLOTS 4096
-static struct { uint32_t addr; HleFn fn; uint32_t target; unsigned flags; int known; } resolved[RESOLVE_SLOTS];
+static struct { uint32_t addr; const char *name; HleFn fn; uint32_t target; unsigned flags; int known; } resolved[RESOLVE_SLOTS];
 /* what recomp_call_external asks of an import's name, worked out once with its resolution: it compared the name against
  * a list of formatting functions (and setjmp, longjmp) on every call, 1.9% of Uncharted's main thread (2026-11-01) */
-enum { RF_FMT = 1, RF_SETJMP = 2, RF_LONGJMP = 4, RF_GXM = 8 };
+enum { RF_FMT = 1, RF_SETJMP = 2, RF_LONGJMP = 4, RF_GXM = 8, RF_FAST = 16 };
 static unsigned name_flags(const char *n) {
 	static const char *const fmts[] = {"sprintf", "snprintf", "vsprintf", "vsnprintf", "sceClibSnprintf", "sceClibVsnprintf", 0};
+	static const char *const fast[] = {"memcpy", "memmove", "memset", "memcmp", "memchr", "strlen", "strnlen", "strcmp",
+		"strncmp", "strcpy", "strncpy", "strcat", "strncat", "strchr", "strrchr", "strstr", "sceClibMemcpy", "sceClibMemset",
+		"sceClibMemmove", "sceClibMemcmp", "sceClibStrcmp", "sceClibStrncmp", "sceClibStrnlen",
+		"__tls_get_addr", "sceKernelGetTLSAddr", "sceKernelGetThreadId", 0};
 	unsigned f = 0;
 	for (int i = 0; fmts[i]; i++) if (!strcmp(fmts[i], n)) f |= RF_FMT;   /* (the formatting functions: the buffer is the first argument) */
+	for (int i = 0; fast[i]; i++) if (!strcmp(fast[i], n)) { f |= RF_FAST; break; }
 	if (!strcmp(n, "setjmp") || !strcmp(n, "_setjmp")) f |= RF_SETJMP;
 	if (!strcmp(n, "longjmp") || !strcmp(n, "_longjmp")) f |= RF_LONGJMP;
 	if (!strncmp(n, "sceGxm", 6)) f |= RF_GXM;
 	return f;
 }
+static int fast_import_bypass(void) {
+	static int v = -1;
+	if (v < 0) {
+		v = !import_stats() && !getenv("RECOMP_WATCH") && !gfxcov_on() &&
+		    !getenv("RECOMP_LOG_IMPORTS") && !getenv("RECOMP_IMPORT_BT") && !recomp_sched_on && !log_gxm();
+	}
+	return v;
+}
 /* an import: the host's implementation, or (*target) a loaded module's export -- which with a host
  * function as well (the GXM boundary's observers) runs after it; *flags: its name's RF_ bits */
-static HleFn hle_resolve(uint32_t addr, const char *name, uint32_t *target, unsigned *flags) {
+static HleFn hle_resolve_cached(uint32_t addr, const char **name_out, uint32_t *target, unsigned *flags) {
 	uint32_t h = (addr >> 4) & (RESOLVE_SLOTS - 1);
+	for (uint32_t k = 0; k < RESOLVE_SLOTS; k++, h = (h + 1) & (RESOLVE_SLOTS - 1)) {
+		if (__atomic_load_n(&resolved[h].known, __ATOMIC_ACQUIRE) && resolved[h].addr == addr) {
+			*name_out = resolved[h].name; *target = resolved[h].target; *flags = resolved[h].flags;
+			return resolved[h].fn;
+		}
+		if (!resolved[h].known) break;
+	}
+	const char *name = import_name_any(addr);
+	*name_out = name;
+	if (!name) { *target = 0; *flags = 0; return 0; }
+	h = (addr >> 4) & (RESOLVE_SLOTS - 1);
 	for (uint32_t k = 0; k < RESOLVE_SLOTS; k++, h = (h + 1) & (RESOLVE_SLOTS - 1)) {
 		if (__atomic_load_n(&resolved[h].known, __ATOMIC_ACQUIRE) && resolved[h].addr == addr) { *target = resolved[h].target; *flags = resolved[h].flags; return resolved[h].fn; }   /* acquire: pairs with the release below, so addr/fn/target are seen filled */
 		if (!resolved[h].known) {   /* benign race: two threads may both resolve the same import */
@@ -245,7 +270,7 @@ static HleFn hle_resolve(uint32_t addr, const char *name, uint32_t *target, unsi
 			else if (!fn && !strncmp(name, "sceGxm", 6)) {   /* no libgxm loaded: the game's GXM calls have nowhere to go */
 				static int said; if (!said) { said = 1; fprintf(stderr, "%s: GXM is Sony's code -- add libgxm_es4 libgpu_es4 to the game's MODULES (packs/<title>/pack.toml)\n", name); }
 			}
-			resolved[h].addr = addr; resolved[h].fn = fn; resolved[h].target = t; resolved[h].flags = name_flags(name);
+			resolved[h].addr = addr; resolved[h].name = name; resolved[h].fn = fn; resolved[h].target = t; resolved[h].flags = name_flags(name);
 			__atomic_store_n(&resolved[h].known, 1, __ATOMIC_RELEASE);
 			*target = t; *flags = resolved[h].flags;
 			return fn;
@@ -326,11 +351,15 @@ void recomp_call_external(Cpu *c, uint32_t addr) {
 	extern int verify_external(Cpu *c, uint32_t addr);   /* in a checker's child: ends the native run */
 	if (verify_external(c, addr)) return;
 #endif
+	extern int recomp_exiting; extern void kernel_exit_now(void); extern void kernel_note_import(const char *name, uint32_t lr);
+	if (__atomic_load_n(&recomp_exiting, __ATOMIC_ACQUIRE)) kernel_exit_now();
 	/* RECOMP_SCHED=vita: the system-call boundary is where a guest thread is preempted (kernel.c's
 	 * scheduler) -- here before the call, and after a host system call returns (it may have woken a
 	 * higher-priority thread, which the hardware would switch to at once) */
 	if (recomp_sched_on) sched_yield_if_preempted();
-	const char *name = import_name_any(addr);
+	const char *name = 0;
+	uint32_t target; unsigned fl;
+	HleFn fn = hle_resolve_cached(addr, &name, &target, &fl);
 	if (!name) {   /* another module's function (its table isn't the caller's) */
 		GuestFn f = guest_lookup(addr & ~1u);
 		if (f) { f(c); return; }
@@ -351,8 +380,7 @@ void recomp_call_external(Cpu *c, uint32_t addr) {
 		if (sf) { fprintf(sf, "%#x %s\n", addr & ~1u, (addr & 3) || (c->r[14] & 1) ? "thumb" : "arm"); fclose(sf); }
 		summary("stopped"); exit(2);
 	}
-	uint32_t target; unsigned fl;
-	HleFn fn = hle_resolve(addr, name, &target, &fl);
+	kernel_note_import(name, c->r[14]);
 	/* The optional list probe isolates a first native open from
 	 * the boot-time save dialog, while keeping each session on one backend. */
 	if (target && !strncmp(name, "sceSaveDataDialog", sizeof "sceSaveDataDialog" - 1) &&
@@ -405,6 +433,18 @@ void recomp_call_external(Cpu *c, uint32_t addr) {
 			return;
 		}
 	}
+	if ((fl & RF_FAST) && !target && fn && fast_import_bypass()) {
+		if (budget) {
+			uint64_t k = __atomic_add_fetch(&ncalls, 1, __ATOMIC_RELAXED);
+			if (k >= budget && !__atomic_load_n(&recomp_budget_hit, __ATOMIC_RELAXED)) {
+				extern int window_active(void);
+				__atomic_store_n(&recomp_budget_hit, 1, __ATOMIC_RELEASE);
+				if (!window_active()) { summary("budget reached"); exit(0); }
+			}
+		}
+		fn(c);
+		return;
+	}
 	gfxcov_api(name, fn, c, 0);   /* RECOMP_GFX_COVERAGE */
 	/* The call counter is what the budget reads: an atomic, never under the lock. Everything else below is
 	 * diagnostics, and it used to cost a global mutex plus a linear scan of the call table on EVERY imported
@@ -412,7 +452,10 @@ void recomp_call_external(Cpu *c, uint32_t addr) {
 	 * millions of libc imports per run -- 2,556,658 strcmp calls in one session (2026-11-28) -- which put
 	 * 20-40 us on each of them: the guest's frames arrived 14 s apart. RECOMP_IMPORT_STATS=0 skips all of it
 	 * for a performance run (the budget still works; the run just ends without the call histogram). */
-	uint64_t k = __atomic_add_fetch(&ncalls, 1, __ATOMIC_RELAXED);
+	static __thread uint32_t tls_ncalls;
+	uint64_t k = 0;
+	if (budget || import_stats()) k = __atomic_add_fetch(&ncalls, 1, __ATOMIC_RELAXED);
+	else if ((++tls_ncalls & 4095u) == 0) __atomic_add_fetch(&ncalls, 4096, __ATOMIC_RELAXED);
 	if (import_stats()) {
 		pthread_mutex_lock(&host_lock);
 		count(name);
@@ -617,6 +660,8 @@ uint32_t tls_block(void) {
 static uint32_t game_entry;
 static void *game(void *arg) {
 	(void)arg;
+	extern void kernel_guest_mark(void); extern void kernel_guest_unmark(void);
+	kernel_guest_mark();
 	recomp_runfast();   /* FPCR is per host thread */
 	recomp_tpidruro = tls_block();
 	kernel_sched_init();   /* RECOMP_SCHED=vita: the main thread takes the first run slot */
@@ -655,6 +700,7 @@ static void *game(void *arg) {
 	fprintf(stderr, "module_start %#x\n", game_entry);
 	guest_lookup(game_entry & ~1u)(&c);
 	fprintf(stderr, "module_start returned %#x\n", c.r[0]);
+	kernel_guest_unmark();
 	summary("module_start returned");
 	exit(0);
 }

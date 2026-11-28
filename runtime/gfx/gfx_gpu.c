@@ -32,6 +32,9 @@
 #include "metrics.h"
 #include "settings.h"
 #include "ssao.h"
+#ifdef __ARM_FEATURE_CRC32
+#include <arm_acle.h>
+#endif
 #ifdef RECOMP_MTL_ARCHIVE
 #include "mtl_archive.h"   /* this machine's archive of Metal's compiles (macOS) */
 #endif
@@ -84,13 +87,13 @@ static GfxGpuFrameCosts last_costs;
 void gfx_gpu_last_frame_costs(GfxGpuFrameCosts *out) { *out = last_costs; }
 #define VRING_WORDS (16u << 20)   /* the vertex ring: 64 MB of PA records, several frames' worth */
 static SDL_GPUBuffer *vring; static SDL_GPUTransferBuffer *vring_xfer; static uint32_t vring_pos;   /* in words */
-#define IRING_WORDS (4u << 20)    /* the index ring: 16 MB of 32-bit indices */
+#define IRING_WORDS (8u << 20)    /* the index ring: 32 MB of 32-bit indices */
 static SDL_GPUBuffer *iring; static SDL_GPUTransferBuffer *iring_xfer; static uint32_t iring_pos;
 /* the LDST window ring: the 64 KB guest-memory windows a vertex program's LDSTs read through (storage buffer 1,
  * usse_spirv.h's USSE_LDST_WINDOW), placed at any word offset (the draw's window table carries it). It replaced a
  * GPU buffer and a transfer buffer created, filled and released for every such draw: free on Metal, 8 ms of
  * Uncharted's render thread a frame on Vulkan (an RTX 5070 Ti at 42-46 fps, CPU-bound) */
-#define WRING_WORDS (8u << 20)    /* 32 MB: 512 windows, a few frames' worth after reuse */
+#define WRING_WORDS (16u << 20)   /* 64 MB: 1024 windows, several frames' worth after reuse */
 static SDL_GPUBuffer *wring; static SDL_GPUTransferBuffer *wring_xfer; static uint32_t wring_pos;   /* in words */
 static uint32_t bw_lo = ~0u, bw_hi, bwr_lo = ~0u, bwr_hi;   /* the pending batch's window words: written this batch (its one upload), and referenced (its fence) */
 static uint32_t n_ldst_new, n_ldst_reused;   /* this frame's windows placed / reused */
@@ -1027,6 +1030,7 @@ typedef struct { uint32_t addr, format, width, height; int layout; int stale, bc
 	 * watched (streak/calm count the frames towards and back out of that); full: the next check
 	 * re-hashes every page (and closes them again); nchk: re-checks in frame chk_frame */
 	uint32_t span, wclock, nph; uint64_t *ph; int hot, streak, calm, full, nchk; uint64_t big_frame, chk_frame;
+	uint32_t stable_frames; uint8_t ever_changed;
 	uint64_t chash, palette_hash; int levels; uint64_t bytes;
 	uint8_t sx, sy; } TexEntry;   /* sx, sy: a view's texels a guest pixel (its source's scale: target_scale) */   /* chash/levels: the uploaded bytes' hash over the whole span and its mip count (get_texture: a texture that moved) */   /* samp[min][mag][addrmode_u][addrmode_v]; layout: GfxTexture's (3 = cube: a 6-layer cube texture) */
 /* The texture table: up to MAXTEX entries and tex_budget() bytes of GPU textures (an estimate per entry, TexEntry.bytes), the
@@ -1053,6 +1057,17 @@ static uint64_t tex_budget(void) {   /* RECOMP_GPU_TEX_BUDGET_MB, default 1024 *
  * step after it is a bijection of the state); lanes fold together at the end. */
 #define HASH_STEP(h, w) do { h = (h ^ (w)) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; } while (0)
 static uint64_t hash_bytes(const void *p, size_t n) {
+#ifdef __ARM_FEATURE_CRC32
+	const uint8_t *b = p; size_t i = 0;
+	uint32_t c0 = (uint32_t)n ^ 0x243F6A88u, c1 = (uint32_t)(n >> 32) ^ 0x13198A2Eu;
+	for (; i + 16 <= n; i += 16) {
+		uint64_t w0, w1; memcpy(&w0, b + i, 8); memcpy(&w1, b + i + 8, 8);
+		c0 = __crc32cd(c0, w0); c1 = __crc32cd(c1, w1);
+	}
+	for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, b + i, 8); c0 = __crc32cd(c0, w); }
+	for (; i < n; i++) c1 = __crc32cb(c1, b[i]);
+	return ((uint64_t)c0 << 32) | c1;
+#else
 	const uint8_t *b = p; size_t i = 0;
 	uint64_t h0 = 0x243F6A8885A308D3ull ^ n, h1 = 0x13198A2E03707344ull, h2 = 0xA4093822299F31D0ull, h3 = 0x082EFA98EC4E6C89ull,
 	         h4 = 0x452821E638D01377ull, h5 = 0xBE5466CF34E90C6Cull, h6 = 0xC0AC29B7C97C50DDull, h7 = 0x3F84D5B5B5470917ull;
@@ -1066,6 +1081,28 @@ static uint64_t hash_bytes(const void *p, size_t n) {
 	uint64_t h = h0;
 	HASH_STEP(h, h1); HASH_STEP(h, h2); HASH_STEP(h, h3); HASH_STEP(h, h4); HASH_STEP(h, h5); HASH_STEP(h, h6); HASH_STEP(h, h7);
 	return h;
+#endif
+}
+/* In-memory-only fast 4-way CRC32C page hash for tex_rehash (keeps hash_bytes stable for on-disk caches). */
+static uint64_t tex_hash_bytes(const void *p, size_t n) {
+#ifdef __ARM_FEATURE_CRC32
+	const uint8_t *b = p; size_t i = 0;
+	uint32_t c0 = (uint32_t)n ^ 0x243F6A88u, c1 = (uint32_t)(n >> 32) ^ 0x13198A2Eu;
+	uint32_t c2 = 0xA4093822u, c3 = 0x082EFA98u;
+	for (; i + 32 <= n; i += 32) {
+		uint64_t w0, w1, w2, w3;
+		memcpy(&w0, b + i, 8); memcpy(&w1, b + i + 8, 8);
+		memcpy(&w2, b + i + 16, 8); memcpy(&w3, b + i + 24, 8);
+		c0 = __crc32cd(c0, w0); c1 = __crc32cd(c1, w1);
+		c2 = __crc32cd(c2, w2); c3 = __crc32cd(c3, w3);
+	}
+	for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, b + i, 8); c0 = __crc32cd(c0, w); }
+	for (; i < n; i++) c1 = __crc32cb(c1, b[i]);
+	c0 ^= c2; c1 ^= c3;
+	return ((uint64_t)c0 << 32) | c1;
+#else
+	return hash_bytes(p, n);
+#endif
 }
 static uint64_t gpu_frame_no;   /* counts presents: an unwatched texture's content is checked once per frame (see get_texture) */
 /* GXM's SceGxmTextureAddrMode: 0 repeat, 1 mirror, 2 clamp match SDL's REPEAT/MIRROR/CLAMP 1:1; the
@@ -1120,7 +1157,11 @@ static void tex_release_samplers(TexEntry *e) {
  * texture's bytes in place (see get_texture's change detection) or its layout changes */
 /* a texture decoded from memory a GPU target has since been downloaded over: decode it again */
 static void textures_invalidate(uint32_t lo, uint32_t hi) {
-	for (int i = 0; i < ntextures; i++) if (textures[i].addr >= lo && textures[i].addr < hi) { textures[i].stale = 1; textures[i].full = 1; textures[i].checked_frame = 0; }
+	for (int i = 0; i < ntextures; i++) {
+		TexEntry *x = &textures[i];
+		uint64_t xhi = (uint64_t)x->addr + (x->span ? x->span : 4ull * x->width * x->height);
+		if ((uint64_t)x->addr < hi && xhi > lo) { x->stale = 1; x->full = 1; x->checked_frame = 0; x->stable_frames = 0; }
+	}
 }
 /* a sampler unit the fragment program reads but the draw left unbound: sample transparent black
  * (SDL_GPU still requires every declared sampler to be bound to something) instead of the scene's
@@ -1437,11 +1478,12 @@ static uint32_t tex_rehash(TexEntry *e, int all, int watched, uint32_t since, ui
 		uint64_t lo = (uint64_t)(p0 + i) << sh, hi = lo + ((uint64_t)1 << sh);
 		if (lo < e->addr) lo = e->addr;
 		if (hi > end) hi = end;
-		uint64_t h = hash_bytes(G((uint32_t)lo), (size_t)(hi - lo)); n_pages_hashed++;
+		uint64_t h = tex_hash_bytes(G((uint32_t)lo), (size_t)(hi - lo)); n_pages_hashed++;
 		if (h != e->ph[i]) { e->ph[i] = h; changed++; if (watched && !flagged) (*missed)++; }
 	}
 	return changed;
 }
+static int tex_backoff_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_GPU_TEX_REHASH_BACKOFF"); v = !e || !*e || atoi(e) != 0; } return v; }
 /* watched or hot: a write fault costs ~6 us a page, hashing a 16 KB page ~0.7 us -- so a texture
  * with more than a quarter of its pages rewritten in each of 3 consecutive frames (a movie frame, a
  * CPU-animated texture) stops being watched and is hashed whole at its first bind of each frame
@@ -1472,8 +1514,26 @@ static TexEntry *get_texture(const GfxTexture *t) {
 	uint64_t palette_hash = t->palette ? hash_bytes(G(t->palette), GFX_TEX_P8_PALETTE_BYTES) : 0;
 	int palette_changed = e && e->palette_hash != palette_hash;
 	if (e && e->ph && e->layout == layout && !e->full && !palette_changed) {   /* the common case: nothing written over it since its last check */
-		int fresh = watch && !e->hot ? gwatch_unchanged(e->addr, e->span, &e->wclock) && (!tex_verify() || e->checked_frame == gpu_frame_no + 1)
-		                             : e->checked_frame == gpu_frame_no + 1;   /* hot, or no watch: once a frame */
+		int fresh;
+		if (watch && !e->hot) {
+			fresh = gwatch_unchanged(e->addr, e->span, &e->wclock) && (!tex_verify() || e->checked_frame == gpu_frame_no + 1);
+		} else if (e->checked_frame == gpu_frame_no + 1) {
+			fresh = 1;
+		} else if (!watch && !e->hot && !e->stale && !e->ever_changed && e->checked_frame && tex_backoff_on()) {
+			uint32_t base_fmt = t->format >> 24;
+			if (base_fmt >= 0x90u && base_fmt <= 0x92u) {
+				fresh = 0;   /* YUV movie/video buffers: always re-check each frame */
+			} else {
+				uint32_t iv = 1;
+				if (e->stable_frames >= 8) {
+					if (e->span <= (64u << 10)) iv = e->stable_frames < 32 ? 2 : 4;
+					else iv = e->stable_frames < 24 ? 4 : e->stable_frames < 64 ? 8 : 16;
+				}
+				fresh = iv > 1 && ((gpu_frame_no + (uint64_t)(e - textures)) % iv) != 0;
+			}
+		} else {
+			fresh = 0;
+		}
 		/* a texture whose pages keep being written within a frame (a page it shares with data the game
 		 * rewrites between draws) re-checks at most 4 times a frame -- a fault and a page hash each;
 		 * its later binds that frame use what was uploaded, and the stamps left open bring the first
@@ -1494,6 +1554,8 @@ static TexEntry *get_texture(const GfxTexture *t) {
 		e->nchk++;
 		if (missed) { n_tex_missed++; fprintf(stderr, "    gpu: texture watch MISSED a write: texture %#x fmt %#x %ux%u, %u of %u pages changed unflagged\n", t->data, t->format, t->width, t->height, missed, e->nph); }
 		tex_policy(e, changed);
+		if (changed || palette_changed) { e->stable_frames = 0; e->ever_changed = 1; }
+		else if (!e->hot && e->stable_frames < 0xffffffffu) e->stable_frames++;
 		e->full = 0; e->checked_frame = gpu_frame_no + 1; e->used = ++tex_clock;
 		t_texhash += us_now() - th0;
 		/* unchanged: written with the same bytes, or only the other data sharing its first/last
@@ -1545,7 +1607,7 @@ static TexEntry *get_texture(const GfxTexture *t) {
 	}
 	tex_index[key] = (uint16_t)(e - textures + 1);
 	e->span = span; e->nph = tex_pages(t->data, span); e->ph = calloc(e->nph ? e->nph : 1, sizeof *e->ph);
-	e->hot = e->streak = e->calm = e->full = 0; e->big_frame = 0;
+	e->hot = e->streak = e->calm = e->full = 0; e->big_frame = 0; e->stable_frames = 0; e->ever_changed = 0;
 	if (watch) e->wclock = gwatch_protect(e->addr, span);   /* before the bytes are hashed and decoded */
 	{ uint32_t none = 0; tex_rehash(e, 1, 0, 0, &none); }
 	e->checked_frame = gpu_frame_no + 1; e->used = ++tex_clock;
@@ -1558,7 +1620,7 @@ static TexEntry *get_texture(const GfxTexture *t) {
 
 /* ---------------------------------------------------------------- render targets */
 typedef struct {
-	uint32_t addr, width, height, stride, format;
+	uint32_t addr, width, height, stride, format, gbytes;
 	uint8_t type;    /* SceGxmColorSurfaceType (GfxTarget.type): the layout guest memory holds this surface in -- the download/upload encoders must use it (Unit 13's G-buffer is tiled; written linearly, the ambient pass read 32x32 blocks of garbage) */
 	SDL_GPUTexture *color, *depth;
 	SDL_GPUTexture *own_depth;    /* the depth texture get_target made for it, if any -- `depth` is usually the depth table's (a scene binds its surface's: gfx_gpu_begin_scene), which this entry must never release */
@@ -1570,6 +1632,7 @@ typedef struct {
 	int self_read;                /* a draw of a scene on it sampled the region it was drawing (same_region_read): its scenes start with a download */
 	int cpu_reads;                /* the game read its guest memory on the CPU (the read watch, see readback_enqueue): read back after every scene */
 	uint32_t edge_lo[2], edge_len[2], edge_hash[2];   /* its partial first and last page's own bytes, and their hash at arming (edge_check) */
+	uint32_t *snap_hashes; uint32_t snap_p0, n_snap_pages, cap_snap_pages;   /* fallback per-page hashes at arming when !gwatch_on() */
 	int armed; uint32_t arm_clock; uint64_t arm_gen;   /* its pages read-armed after a scene (readback_enqueue): the game-touch clock then and its gen --
 	                                                    * pages the game touched later, with no GPU write since, are the game's (target_download_to_guest keeps them) */
 	uint64_t drawn_frame, prev_drawn_frame;   /* the last two frames (gpu_frame_no) a scene drew into it: drawn every frame, or now and then (skip_lossless) */
@@ -1779,6 +1842,16 @@ static float h2f(uint16_t h) {
  * when full, the least recently used one is synced back to guest memory and released */
 #define MAXTARGET 32
 static TargetEntry targets[MAXTARGET]; static int ntargets;
+static uint64_t tgt_addr_lo = ~0ull, tgt_addr_hi; static int tgt_bounds_dirty = 1;
+static void targets_refresh_bounds(void) {
+	uint64_t lo = ~0ull, hi = 0;
+	for (int i = 0; i < ntargets; i++) {
+		TargetEntry *e = &targets[i]; if (!e->color) continue;
+		if (e->addr < lo) lo = e->addr;
+		if ((uint64_t)e->addr + e->gbytes > hi) hi = (uint64_t)e->addr + e->gbytes;
+	}
+	tgt_addr_lo = lo; tgt_addr_hi = hi; tgt_bounds_dirty = 0;
+}
 static uint64_t target_clock;
 static void target_download_to_guest(TargetEntry *e);
 static uint32_t n_fallback, n_gpu_draws; static uint64_t n_gpu_indices;   /* n_gpu_indices: this frame's GPU draws' index counts summed (RECOMP_GPU_STATS: how much geometry -- a level of detail setting's effect) */
@@ -1802,6 +1875,7 @@ static int trace_sync(void) {   /* RECOMP_GPU_TRACE_SYNC=1: every sync, flush an
  * allocated) */
 static void target_release(TargetEntry *e) {
 	free(e->present_pixels); e->present_pixels = 0;
+	free(e->snap_hashes); e->snap_hashes = 0; e->n_snap_pages = e->cap_snap_pages = 0;
 	/* pending draws or view passes that read any of its textures go first (batch_retire, as view_entry does for a view):
 	 * an LRU eviction in get_target_at released a target whose colour a hoisted view pass (batch_add_view's src) still
 	 * named, and the batch's submit crashed in the driver -- twice in character creation once the swizzled views made
@@ -1815,6 +1889,7 @@ static void target_release(TargetEntry *e) {
 	if (e->own_depth) SDL_ReleaseGPUTexture(gpu(), e->own_depth);
 	if (e->mv) SDL_ReleaseGPUTexture(gpu(), e->mv);
 	e->color = e->fetch_copy = e->lo = e->snap = e->depth = e->own_depth = e->mv = 0;
+	tgt_bounds_dirty = 1;
 }
 /* FSR upscaling (M4, RECOMP_FSR_RENDER=<n> below the render scale): the main target -- by its address and size, last
  * frame's -- is drawn at that internal scale; FSR writes the frame at the render scale into the same address's entry at
@@ -1857,6 +1932,7 @@ static TargetEntry *get_target_at(const GfxTarget *t, uint8_t sx, uint8_t sy) {
 		target_release(e);
 	}
 	memset(e, 0, sizeof *e); e->addr = t->data; e->width = t->stride; e->height = t->height; e->format = t->format; e->type = t->type; e->used = ++target_clock; e->sx = sx; e->sy = sy;
+	e->gbytes = (uint32_t)gfx_target_bpp(t) * e->width * e->height;
 	e->kind = target_kind(t->format);
 	e->cpu_dirty = 1; e->gen = ++write_clock;   /* starts as whatever guest memory holds (an earlier frame's render, a CPU write) */
 	SDL_GPUTextureCreateInfo tci = { .type = SDL_GPU_TEXTURETYPE_2D, .format = kind_format(e->kind),
@@ -1873,6 +1949,7 @@ static TargetEntry *get_target_at(const GfxTarget *t, uint8_t sx, uint8_t sy) {
 		memset(e, 0, sizeof *e);
 		return 0;
 	}
+	tgt_bounds_dirty = 1;
 	return e;
 }
 /* guest memory -> the GPU colour texture (a CPU-fallback draw wrote guest memory; later GPU draws
@@ -2042,6 +2119,21 @@ static uint32_t guest_page_hash(uint32_t page);
  * back as coloured blocks on the character's chest after a stale download (user's F12 capture frame_7093, texture
  * 0x1fa70040; 2026-11-20). The edge bytes are hashed at arming; a download keeps them when the hash moved (the game wrote
  * them since). */
+static uint32_t guest_page_hash(uint32_t page);
+static void snap_arm(TargetEntry *e, uint32_t gbytes) {
+	const int sh = gwatch_page_shift(); const uint64_t ps = 1ull << sh;
+	const uint64_t a = ((uint64_t)e->addr + ps - 1) & ~(ps - 1), b = ((uint64_t)e->addr + gbytes) & ~(ps - 1);
+	if (b <= a) { e->n_snap_pages = 0; return; }
+	uint32_t p0 = (uint32_t)(a >> sh), np = (uint32_t)((b - a) >> sh);
+	if (np > e->cap_snap_pages) {
+		free(e->snap_hashes);
+		e->snap_hashes = malloc((size_t)np * sizeof *e->snap_hashes);
+		e->cap_snap_pages = e->snap_hashes ? np : 0;
+	}
+	if (!e->snap_hashes) { e->n_snap_pages = 0; return; }
+	e->snap_p0 = p0; e->n_snap_pages = np;
+	for (uint32_t i = 0; i < np; i++) e->snap_hashes[i] = guest_page_hash(p0 + i);
+}
 static uint32_t bytes_hash(uint32_t a, uint32_t n) { uint32_t h = 2166136261u; const uint8_t *p = G(a); for (uint32_t i = 0; i < n; i++) h = (h ^ p[i]) * 16777619u; return h | 1; }
 static void edge_arm(TargetEntry *e, uint32_t gbytes) {
 	const uint32_t ps = 1u << gwatch_page_shift(), a = e->addr, end = e->addr + gbytes;
@@ -2054,42 +2146,41 @@ static void edge_arm(TargetEntry *e, uint32_t gbytes) {
 static int edge_changed(const TargetEntry *e, int k) { return e->edge_len[k] && bytes_hash(e->edge_lo[k], e->edge_len[k]) != e->edge_hash[k]; }
 static int kept_pages_find(TargetEntry *e, uint32_t gbytes, KeptRange **out) {
 	*out = 0;
-	if (keep_rewritten_on() && e->armed && e->arm_gen == e->gen && gbytes && (edge_changed(e, 0) || edge_changed(e, 1))) {
-		/* (the whole pages below, with the changed edges first and last: the ranges stay in address order) */
-		uint32_t *hash, *touch = game_touch_pages(&hash);
-		int sh = gwatch_page_shift(); const uint64_t ps = 1ull << sh;
-		const uint64_t a = ((uint64_t)e->addr + ps - 1) & ~(ps - 1), b = ((uint64_t)e->addr + gbytes) & ~(ps - 1);
-		KeptRange *r = malloc(sizeof *r * (size_t)(4 + (b > a ? (b - a) >> sh : 0))); int n = 0;
-		if (edge_changed(e, 0)) { r[n].addr = e->edge_lo[0]; r[n].len = e->edge_len[0]; r[n].save = 0; n++; }
-		if (touch) for (uint64_t p = a >> sh; p < (b >> sh); p++) {
-			if (__atomic_load_n(&touch[p], __ATOMIC_ACQUIRE) <= e->arm_clock) continue;
-			if (guest_page_hash((uint32_t)p) == __atomic_load_n(&hash[p], __ATOMIC_ACQUIRE)) continue;
-			uint32_t lo = (uint32_t)(p << sh), len = 1u << sh;
-			if (n && r[n - 1].addr + r[n - 1].len == lo) { r[n - 1].len += len; continue; }
+	if (!keep_rewritten_on() || !e->armed || e->arm_gen != e->gen || !gbytes) return 0;
+	uint32_t *hash, *touch = game_touch_pages(&hash);
+	int have_snap = !touch && e->snap_hashes && e->n_snap_pages;
+	int e0 = edge_changed(e, 0), e1 = edge_changed(e, 1);
+	if (!touch && !have_snap && !e0 && !e1) return 0;
+	int sh = gwatch_page_shift(); const uint64_t ps = 1ull << sh;
+	const uint64_t a = ((uint64_t)e->addr + ps - 1) & ~(ps - 1), b = ((uint64_t)e->addr + gbytes) & ~(ps - 1);
+	int n = 0, cap = 0; KeptRange *r = 0; uint32_t npages_kept = 0;
+	if (e0) { cap = 16; r = malloc(sizeof *r * (size_t)cap); r[n].addr = e->edge_lo[0]; r[n].len = e->edge_len[0]; r[n].save = 0; n++; }
+	if ((touch || have_snap) && b > a) {
+		for (uint32_t p = (uint32_t)(a >> sh); p < (uint32_t)(b >> sh); p++) {
+			if (touch) {
+				if (__atomic_load_n(&touch[p], __ATOMIC_ACQUIRE) <= e->arm_clock) continue;
+				if (guest_page_hash(p) == __atomic_load_n(&hash[p], __ATOMIC_ACQUIRE)) continue;   /* touched but unchanged: a read */
+			} else {
+				uint32_t idx = p - e->snap_p0;
+				if (idx >= e->n_snap_pages || guest_page_hash(p) == e->snap_hashes[idx]) continue;
+			}
+			uint32_t lo = p << sh, len = 1u << sh;
+			npages_kept++;
+			if (n && r[n - 1].addr + r[n - 1].len == lo) { r[n - 1].len += len; continue; }   /* runs of pages, one range each */
+			if (n == cap) { cap = cap ? 2 * cap : 16; r = realloc(r, sizeof *r * (size_t)cap); }
 			r[n].addr = lo; r[n].len = len; r[n].save = 0; n++;
 		}
-		if (edge_changed(e, 1)) { if (n && r[n - 1].addr + r[n - 1].len == e->edge_lo[1]) r[n - 1].len += e->edge_len[1]; else { r[n].addr = e->edge_lo[1]; r[n].len = e->edge_len[1]; r[n].save = 0; n++; } }
-		static int said; if (said++ < 12) fprintf(stderr, "    gpu: target %#x %ux%u: the game rewrote its partial edge page(s) after its last scene; kept over a download %s\n", e->addr, e->width, e->height, sync_why);
-		*out = r; return n;
 	}
-	uint32_t *hash, *touch = game_touch_pages(&hash);
-	if (!keep_rewritten_on() || !touch || !e->armed || e->arm_gen != e->gen || !gbytes) return 0;
-	int sh = gwatch_page_shift(); const uint64_t ps = 1ull << sh;
-	const uint64_t a = ((uint64_t)e->addr + ps - 1) & ~(ps - 1), b = ((uint64_t)e->addr + gbytes) & ~(ps - 1);   /* the whole pages gwatch_read_arm armed */
-	if (b <= a) return 0;
-	int n = 0, cap = 0; KeptRange *r = 0; uint32_t npages_kept = 0;
-	for (uint32_t p = (uint32_t)(a >> sh); p < (uint32_t)(b >> sh); p++) {
-		if (__atomic_load_n(&touch[p], __ATOMIC_ACQUIRE) <= e->arm_clock) continue;
-		if (guest_page_hash(p) == __atomic_load_n(&hash[p], __ATOMIC_ACQUIRE)) continue;   /* touched but unchanged: a read */
-		uint32_t lo = p << sh, len = 1u << sh;
-		npages_kept++;
-		if (n && r[n - 1].addr + r[n - 1].len == lo) { r[n - 1].len += len; continue; }   /* runs of pages, one range each */
-		if (n == cap) { cap = cap ? 2 * cap : 16; r = realloc(r, sizeof *r * (size_t)cap); }
-		r[n].addr = lo; r[n].len = len; r[n].save = 0; n++;
+	if (e1) {
+		if (n && r[n - 1].addr + r[n - 1].len == e->edge_lo[1]) r[n - 1].len += e->edge_len[1];
+		else {
+			if (n == cap) { cap = cap ? 2 * cap : 16; r = realloc(r, sizeof *r * (size_t)cap); }
+			r[n].addr = e->edge_lo[1]; r[n].len = e->edge_len[1]; r[n].save = 0; n++;
+		}
 	}
 	if (n) {
-		static int said; if (said++ < 12) fprintf(stderr, "    gpu: target %#x %ux%u: %u of its pages the game rewrote after its last scene keep the game's bytes over a download %s\n",
-		                                         e->addr, e->width, e->height, npages_kept, sync_why);
+		static int said; if (said++ < 12) fprintf(stderr, "    gpu: target %#x %ux%u: %u of its pages%s the game rewrote after its last scene keep the game's bytes over a download %s\n",
+		                                         e->addr, e->width, e->height, npages_kept, (e0 || e1) ? " (+edge)" : "", sync_why);
 		if (trace_sync()) fprintf(stderr, "gpu trace: download target %#x keeps %u pages (rewritten after its last scene)\n", e->addr, npages_kept);
 	}
 	*out = r; return n;
@@ -2101,18 +2192,41 @@ static int kept_pages_find(TargetEntry *e, uint32_t gbytes, KeptRange **out) {
 static int target_rewritten_under(TargetEntry *e, uint32_t lo, uint32_t hi) {
 	uint32_t *hash, *touch = game_touch_pages(&hash);
 	if (!keep_rewritten_on() || !e->armed || e->arm_gen != e->gen) return 0;
-	for (int k = 0; k < 2; k++) if (e->edge_len[k] && e->edge_lo[k] < hi && e->edge_lo[k] + e->edge_len[k] > lo && edge_changed(e, k)) return 1;   /* (edge_arm) */
-	if (!touch) return 0;
+	int have_snap = !touch && e->snap_hashes && e->n_snap_pages;
+	/* When !touch, cache per-(target, gen, lo, hi, frame) so 300+ draws/frame binding the same texture
+	 * over a dead render target don't re-hash the same pages hundreds of times per frame. */
+	enum { RWC_N = 64 };
+	static struct { TargetEntry *e; uint64_t gen, frame; uint32_t lo, hi; int res; } rwc[RWC_N];
+	static uint32_t rwc_next;
+	if (!touch) {
+		for (int i = 0; i < RWC_N; i++) {
+			if (rwc[i].e == e && rwc[i].gen == e->gen && rwc[i].frame == gpu_frame_no && rwc[i].lo == lo && rwc[i].hi == hi)
+				return rwc[i].res;
+		}
+	}
+	int res = 0;
+	for (int k = 0; k < 2; k++) if (e->edge_len[k] && e->edge_lo[k] < hi && e->edge_lo[k] + e->edge_len[k] > lo && edge_changed(e, k)) { res = 1; goto out; }   /* (edge_arm) */
+	if (!touch && !have_snap) goto out;
 	GfxTarget g = target_entry_as_gfx(e);
 	int sh = gwatch_page_shift(); const uint64_t ps = 1ull << sh;
 	uint64_t a = ((uint64_t)e->addr + ps - 1) & ~(ps - 1), b = ((uint64_t)e->addr + (uint64_t)gfx_target_bpp(&g) * e->width * e->height) & ~(ps - 1);
 	if (lo > a) a = lo & ~(ps - 1);
 	if ((uint64_t)hi < b) b = ((uint64_t)hi + ps - 1) & ~(ps - 1);
 	for (uint64_t p = a >> sh; p < (b >> sh); p++) {
-		if (__atomic_load_n(&touch[p], __ATOMIC_ACQUIRE) <= e->arm_clock) continue;
-		if (guest_page_hash((uint32_t)p) != __atomic_load_n(&hash[p], __ATOMIC_ACQUIRE)) return 1;
+		if (touch) {
+			if (__atomic_load_n(&touch[p], __ATOMIC_ACQUIRE) <= e->arm_clock) continue;
+			if (guest_page_hash((uint32_t)p) != __atomic_load_n(&hash[p], __ATOMIC_ACQUIRE)) { res = 1; goto out; }
+		} else {
+			uint32_t idx = (uint32_t)p - e->snap_p0;
+			if (idx < e->n_snap_pages && guest_page_hash((uint32_t)p) != e->snap_hashes[idx]) { res = 1; goto out; }
+		}
 	}
-	return 0;
+out:
+	if (!touch) {
+		uint32_t slot = rwc_next++ & (RWC_N - 1);
+		rwc[slot].e = e; rwc[slot].gen = e->gen; rwc[slot].frame = gpu_frame_no; rwc[slot].lo = lo; rwc[slot].hi = hi; rwc[slot].res = res;
+	}
+	return res;
 }
 static void kept_pages_save(KeptRange *r, int n) { for (int k = 0; k < n; k++) { r[k].save = malloc(r[k].len); memcpy(r[k].save, G(r[k].addr), r[k].len); } }
 static void kept_pages_restore(KeptRange *r, int n) {
@@ -2144,6 +2258,7 @@ static void target_download_to_guest(TargetEntry *e) {
 		free(kept);
 		e->gpu_dirty = 0;
 		if (e->armed) for (int k = 0; k < 2; k++) if (e->edge_len[k]) e->edge_hash[k] = bytes_hash(e->edge_lo[k], e->edge_len[k]);   /* (our own write is not the game's) */
+		if (e->armed && e->snap_hashes) for (uint32_t i = 0; i < e->n_snap_pages; i++) e->snap_hashes[i] = guest_page_hash(e->snap_p0 + i);
 		textures_invalidate(e->addr, e->addr + gbytes);
 		t_tgt_download += us_now() - tdl0;
 		if (hitch_log() && us_now() - tdl0 > 1000) fprintf(stderr, "    gpu hitch: target %#x %ux%u downloaded to guest memory %s in %.2f ms\n", e->addr, e->width, e->height, sync_why, (us_now() - tdl0) / 1e3);
@@ -2167,6 +2282,7 @@ static void target_download_to_guest(TargetEntry *e) {
 	free(f);
 	e->gpu_dirty = 0;
 	if (e->armed) for (int k = 0; k < 2; k++) if (e->edge_len[k]) e->edge_hash[k] = bytes_hash(e->edge_lo[k], e->edge_len[k]);
+	if (e->armed && e->snap_hashes) for (uint32_t i = 0; i < e->n_snap_pages; i++) e->snap_hashes[i] = guest_page_hash(e->snap_p0 + i);
 	textures_invalidate(e->addr, e->addr + gbytes);
 	t_tgt_download += us_now() - tdl0;
 	if (hitch_log() && us_now() - tdl0 > 1000) fprintf(stderr, "    gpu hitch: target %#x %ux%u downloaded to guest memory %s in %.2f ms\n", e->addr, e->width, e->height, sync_why, (us_now() - tdl0) / 1e3);
@@ -3507,11 +3623,22 @@ static uint32_t rw_pending[16]; static int rw_npending;
 /* per guest page: the game-touch clock when the game (not this renderer: gfx_host_depth) last faulted on it while it was
  * read-armed -- a load or a store, the handler can't tell (target_download_to_guest's kept pages). 4 bytes a host page */
 static uint32_t *game_touch, *game_touch_hash; static uint32_t touch_clock;
-static uint32_t guest_page_hash(uint32_t page) {   /* (a page's bytes, cheaply: FNV-style over 64-bit words; never 0) */
+static uint32_t guest_page_hash(uint32_t page) {   /* (a page's bytes, cheaply; never 0) */
 	const uint64_t *w = (const uint64_t *)G(page << gwatch_page_shift()); const size_t n = ((size_t)1 << gwatch_page_shift()) / 8;
+#ifdef __ARM_FEATURE_CRC32
+	uint32_t c0 = 0xffffffffu, c1 = 0x9e3779b9u, c2 = 0x85ebca6bu, c3 = 0xc2b2ae35u;
+	size_t i = 0;
+	for (; i + 4 <= n; i += 4) {
+		c0 = __crc32cd(c0, w[i]); c1 = __crc32cd(c1, w[i + 1]);
+		c2 = __crc32cd(c2, w[i + 2]); c3 = __crc32cd(c3, w[i + 3]);
+	}
+	for (; i < n; i++) c0 = __crc32cd(c0, w[i]);
+	return (c0 ^ c1 ^ c2 ^ c3) | 1u;
+#else
 	uint64_t h = 0xcbf29ce484222325ull;
 	for (size_t i = 0; i < n; i++) { h ^= w[i]; h *= 0x100000001b3ull; h ^= h >> 31; }
 	return (uint32_t)(h ^ (h >> 32)) | 1u;
+#endif
 }
 static void read_hook(uint32_t addr) {   /* (from the fault handler, any thread: records only) */
 	if (gfx_host_depth) return;
@@ -3545,9 +3672,16 @@ static void readback_enqueue(TargetEntry *e) {
 	if (watch) read_watch_marks();
 	if (!e || !e->addr || !e->gpu_dirty) return;
 	if (!all && !e->cpu_reads && ((e->sampled && e->kind != TK_F32) || !maxpx || e->width * e->height > (uint32_t)maxpx)) {
-		if (watch) { GfxTarget g = target_entry_as_gfx(e); const uint32_t c0 = __atomic_load_n(&touch_clock, __ATOMIC_ACQUIRE);   /* (before arming: a fault in between counts as after) */
-			gwatch_read_arm(e->addr, (uint32_t)gfx_target_bpp(&g) * e->width * e->height); e->armed = 1; e->arm_clock = c0; e->arm_gen = e->gen;
-			edge_arm(e, (uint32_t)gfx_target_bpp(&g) * e->width * e->height); }
+		GfxTarget g = target_entry_as_gfx(e);
+		uint32_t gbytes = (uint32_t)gfx_target_bpp(&g) * e->width * e->height;
+		if (watch) { const uint32_t c0 = __atomic_load_n(&touch_clock, __ATOMIC_ACQUIRE);   /* (before arming: a fault in between counts as after) */
+			gwatch_read_arm(e->addr, gbytes); e->armed = 1; e->arm_clock = c0; e->arm_gen = e->gen;
+			edge_arm(e, gbytes); }
+		else if (keep_rewritten_on() && gbytes) {
+			snap_arm(e, gbytes);
+			edge_arm(e, gbytes);
+			e->armed = 1; e->arm_gen = e->gen;
+		}
 		return;
 	}   /* RECOMP_GPU_READBACK_ALL=1 (diagnosis): every scene's target, so guest memory holds what the console's would -- does the game read a target on the CPU the rule above misses? */
 	readbacks_complete(e->addr, e->addr + 1);   /* an older copy of this one first */
@@ -3613,6 +3747,10 @@ void gfx_gpu_guest_written(uint32_t addr, uint32_t len) {
 		uint32_t hi = de->key + 4u * de->w * de->h;   /* generous: every depth/stencil format is at most 4 bytes a sample */
 		if (addr < hi && addr + len > de->key) de->gpu_newer = 0;
 	}
+	if (!gwatch_on() && len) {
+		uint64_t end = (uint64_t)addr + len;
+		textures_invalidate(addr, end > 0xffffffffull ? 0xffffffffu : (uint32_t)end);
+	}
 }
 /* a file read into guest memory (gfx.h gfx_guest_replacing): no download first. Phantasy Star Nova (2026-11-18) reuses
  * memory where character creation's 1024x1024 RGBA targets were for the story's UI atlas and character textures; file
@@ -3642,6 +3780,10 @@ void gfx_gpu_guest_replacing(uint32_t addr, uint32_t len) {
 void gfx_gpu_guest_replaced(uint32_t addr, uint32_t len) {
 	if (!gpu() || !len) return;
 	targets_drop_under(addr, len, "replaced");
+	if (!gwatch_on()) {
+		uint64_t end = (uint64_t)addr + len;
+		textures_invalidate(addr, end > 0xffffffffull ? 0xffffffffu : (uint32_t)end);
+	}
 }
 /* every GPU target -> guest memory (gfxreplay's RECOMP_REPLAY_DRAWS dump: the state mid-frame) */
 void gfx_gpu_sync_all(void) { if (!gpu()) return; batch_flush("sync to guest"); readbacks_complete(0, ~0u); for (int i = 0; i < ntargets; i++) if (targets[i].gpu_dirty) target_download_to_guest(&targets[i]); }
@@ -4150,18 +4292,22 @@ static TexEntry *target_view(const GfxTexture *tex, TargetEntry **exact) {
 		if (scene_snap) snap = 1;
 		else if (!scene_entry->self_read) { scene_entry->self_read = 1; fprintf(stderr, "    gpu: target %#x %ux%u read under its own draw (texture %#x %ux%u, draw clip %d,%d-%d,%d): its scenes start from guest memory\n", scene_entry->addr, scene_entry->width, scene_entry->height, tex->data, tex->width, tex->height, cur_wx0, cur_wy0, cur_wx1, cur_wy1); }
 	}
+	if (tgt_bounds_dirty) targets_refresh_bounds();
+	const uint32_t tfmt = tex->format & 0xff000000u;
+	const int may_depth = tfmt == 0x15000000u || tfmt == 0x09000000u;
+	if (!snap && !may_depth && (uint64_t)tex->data >= tgt_addr_hi) return 0;
 	uint32_t span = tex_span(tex), xhi = tex->data + (span ? span : 4u * tex->width * tex->height);   /* the bytes it reads (a generous 16 a texel, as before, reached past small textures into the next target) */
+	if (!snap && !may_depth && ((uint64_t)xhi <= tgt_addr_lo || (uint64_t)tex->data >= tgt_addr_hi)) return 0;
 	TargetEntry *best = 0; DepthEntry *dbest = 0;
-	for (int ti = 0; ti < ntargets; ti++) {   /* the newest target holding the texture's first texel */
+	if ((uint64_t)tex->data >= tgt_addr_lo && (uint64_t)tex->data < tgt_addr_hi) for (int ti = 0; ti < ntargets; ti++) {   /* the newest target holding the texture's first texel */
 		TargetEntry *te2 = &targets[ti]; if (!te2->color) continue;
-		GfxTarget tg = target_entry_as_gfx(te2);
-		uint32_t thi = te2->addr + (uint32_t)gfx_target_bpp(&tg) * te2->width * te2->height;
+		uint32_t thi = te2->addr + te2->gbytes;
 		if (tex->data < te2->addr || tex->data >= thi) continue;
 		if (!best || te2->gen > best->gen) best = te2;
 		te2->sampled = 1;
 	}
-	const int x8u24 = (tex->format & 0xff000000u) == 0x15000000u;
-	for (int i = 0; i < MAXDEPTHG; i++) {   /* the newest depth surface starting at the texture (an X8U24 one: or in its first two sample rows, the next sample of an MSAA surface's pixel -- Killzone reads its 4X pass's depth at +0 and +4) */
+	const int x8u24 = tfmt == 0x15000000u;
+	if (may_depth) for (int i = 0; i < MAXDEPTHG; i++) {   /* the newest depth surface starting at the texture (an X8U24 one: or in its first two sample rows, the next sample of an MSAA surface's pixel -- Killzone reads its 4X pass's depth at +0 and +4) */
 		DepthEntry *de = &depthsg[i]; if (!de->tex || (de->key != tex->data && !(x8u24 && tex->data > de->key && tex->data - de->key < 8u * de->ds_stride))) continue;
 		if (!dbest || de->gen > dbest->gen) dbest = de;
 	}
@@ -4250,10 +4396,9 @@ static TexEntry *target_view(const GfxTexture *tex, TargetEntry **exact) {
 	 * had views) */
 guest:;
 	TargetEntry *list[MAXTARGET]; int n = 0;
-	for (int ti = 0; ti < ntargets; ti++) {
+	if ((uint64_t)tex->data < tgt_addr_hi && (uint64_t)xhi > tgt_addr_lo) for (int ti = 0; ti < ntargets; ti++) {
 		TargetEntry *te2 = &targets[ti]; if (!te2->color || !te2->gpu_dirty || (snap && te2 == scene_entry)) continue;   /* (snap: memory holds its starting pixels) */
-		GfxTarget tg = target_entry_as_gfx(te2);
-		uint32_t thi = te2->addr + (uint32_t)gfx_target_bpp(&tg) * te2->width * te2->height;
+		uint32_t thi = te2->addr + te2->gbytes;
 		if (tex->data >= thi || xhi <= te2->addr) continue;
 		list[n++] = te2;
 	}
@@ -4898,8 +5043,7 @@ static void sync_draw_reads(const GfxDraw *d, int textures, const UsseProgram *f
 	TargetEntry *list[MAXTARGET]; int nl = 0;
 	for (int ti = 0; ti < ntargets; ti++) {
 		TargetEntry *te = &targets[ti]; if (!te->color || !te->gpu_dirty || te == scene_entry) continue;
-		GfxTarget tg = target_entry_as_gfx(te);
-		uint32_t lo = te->addr, hi = lo + (uint32_t)gfx_target_bpp(&tg) * te->width * te->height;
+		uint32_t lo = te->addr, hi = lo + te->gbytes;
 		for (int k = 0; k < n; k++) if (a[k] >= lo && a[k] < hi) { list[nl++] = te; break; }
 	}
 	for (int x = 1; x < nl; x++) for (int y = x; y > 0 && list[y - 1]->gen > list[y]->gen; y--) { TargetEntry *t = list[y]; list[y] = list[y - 1]; list[y - 1] = t; }
@@ -4964,7 +5108,12 @@ static void vf_plan(const GfxDraw *d, const UsseVertexLayout *vl, int npa, VfPla
 	if (g_lines_draw) { p->ntri = n / 2; p->nidx = 2 * (n / 2); }   /* (lines: ntri counts lines, two indices each, the game's own list) */   /* (a point is two triangles: the CPU packer, each point's record six times) */
 	uint32_t lo = ~0u, hi = 0; const uint8_t *ib = G(d->indices);   /* the index range, both paths need it */
 	if (d->index_format) for (uint32_t i = 0; i < n; i++) { uint32_t ix; memcpy(&ix, ib + 4 * i, 4); if (ix < lo) lo = ix; if (ix > hi) hi = ix; }
-	else for (uint32_t i = 0; i < n; i++) { uint16_t ix; memcpy(&ix, ib + 2 * i, 2); if (ix < lo) lo = ix; if (ix > hi) hi = ix; }
+	else if (n && !((uintptr_t)ib & 1)) {
+		const uint16_t *ib16 = (const uint16_t *)ib;
+		uint16_t lo16 = 0xffffu, hi16 = 0;
+		for (uint32_t i = 0; i < n; i++) { uint16_t ix = ib16[i]; if (ix < lo16) lo16 = ix; if (ix > hi16) hi16 = ix; }
+		lo = lo16; hi = hi16;
+	} else for (uint32_t i = 0; i < n; i++) { uint16_t ix; memcpy(&ix, ib + 2 * i, 2); if (ix < lo) lo = ix; if (ix > hi) hi = ix; }
 	p->lo = lo; p->hi = hi;
 	if (cpu_vfetch() || !p->ntri || g_points_draw) return;
 	GfxVertexPacker pk; gfx_vertex_packer_init(&pk, d, vl, npa);
@@ -4996,7 +5145,7 @@ static void vf_plan(const GfxDraw *d, const UsseVertexLayout *vl, int npa, VfPla
 		total += bytes; p->words += (uint32_t)((bytes + 3) / 4) + 1;
 	}
 	if (total > VF_MAX_BYTES || hi - lo + 1 > 4u * p->nidx + 4096 || p->words > VRING_WORDS || p->nidx > IRING_WORDS) return;
-	p->hash = hash32(vf, sizeof *vf) | 1;   /* (the struct was zeroed: its padding hashes alike) */
+	p->hash = hash32(vf, offsetof(UsseVfLayout, a) + (size_t)vf->n * sizeof(vf->a[0])) | 1;   /* (the struct was zeroed: hash only populated attributes) */
 	p->gpu = 1;
 }
 /* the LDST ring's recent windows, by guest address: a draw whose window holds the same 64 KB as one already placed in
@@ -5966,19 +6115,22 @@ void gfx_gpu_draw(const GfxDraw *d) {
 	 * themselves.) */
 	static int gpu_fetch = -1; if (gpu_fetch < 0) gpu_fetch = getenv("RECOMP_GPU_NO_FETCH") == 0;
 	if (fl && fl->frag_color_used && !gpu_fetch) { soft_fallback(d, "framebuffer colour (FRAGCOLOR)"); return; }
-	__atomic_add_fetch(&n_gpu_draws, 1, __ATOMIC_RELAXED); n_gpu_indices += d->count;
+	__atomic_store_n(&n_gpu_draws, n_gpu_draws + 1, __ATOMIC_RELAXED); n_gpu_indices += d->count;
 	t_setup += us_now() - td0;
 	uint64_t tsh0 = us_now();
 	/* render scale > 1: the units that read a GPU render target's bytes at another texel size,
 	 * point-sampled (usse_spirv.c's snap_fetch: their reads at the 1x pixel centre) */
 	uint32_t snap_mask = 0;
-	if (any_scaled()) for (int i = 0; i < 16; i++) {
-		const GfxTexture *tx = &d->tex[i]; uint32_t tb;
-		if (!tx->data || (cube_mask >> i & 1) || tx->min_filter || tx->mag_filter || !(tb = (uint32_t)gfx_texture_bpp(tx))) continue;
-		for (int k = 0; k < ntargets; k++) {
-			TargetEntry *te = &targets[k]; if (!te->color || !TSCALED(te)) continue;   /* (a target at 1x: its texels are the bytes' size) */
-			GfxTarget tg = target_entry_as_gfx(te); uint32_t bpp = (uint32_t)gfx_target_bpp(&tg);
-			if (tx->data >= te->addr && tx->data < te->addr + bpp * te->width * te->height && bpp != tb) { snap_mask |= 1u << i; break; }
+	if (any_scaled()) {
+		if (tgt_bounds_dirty) targets_refresh_bounds();
+		for (int i = 0; i < 16; i++) {
+			const GfxTexture *tx = &d->tex[i]; uint32_t tb;
+			if (!tx->data || (uint64_t)tx->data < tgt_addr_lo || (uint64_t)tx->data >= tgt_addr_hi || (cube_mask >> i & 1) || tx->min_filter || tx->mag_filter || !(tb = (uint32_t)gfx_texture_bpp(tx))) continue;
+			for (int k = 0; k < ntargets; k++) {
+				TargetEntry *te = &targets[k]; if (!te->color || !TSCALED(te)) continue;   /* (a target at 1x: its texels are the bytes' size) */
+				uint32_t bpp = te->gbytes / (te->width * te->height);
+				if (tx->data >= te->addr && tx->data < te->addr + te->gbytes && bpp != tb) { snap_mask |= 1u << i; break; }
+			}
 		}
 	}
 	VfPlan plan; vf_plan(d, vl, usse_program_pa_words(vp), &plan);   /* the vertex data path (above) picks the vertex shader variant */
@@ -6440,6 +6592,8 @@ static void *fm_poll(void *arg) {
 	return 0;
 }
 static struct { uint64_t last_done, last_report, acc_busy, frame_acc, max_frame, acc_lat, max_lat, acc_inflight, max_inflight; uint32_t nframes, nmarks, npresent; } fmst;
+static struct { char tag[320]; uint64_t busy, lat, idle; int present; } fm_cur[32], fm_last[32];
+static int fm_ncur, fm_nlast;
 static void fence_mark(int present) {
 	static int started; if (!started) { started = 1; pthread_t t; pthread_create(&t, 0, fm_poll, 0); pthread_detach(t); }
 	pthread_mutex_lock(&fm_m);
@@ -6450,9 +6604,17 @@ static void fence_mark(int present) {
 		uint64_t idle = fmst.last_done && e->submit > fmst.last_done ? e->submit - fmst.last_done : 0;   /* the GPU had nothing queued between the previous mark's completion and this one's submit */
 		if (e->done > fmst.last_done) fmst.last_done = e->done;
 		fmst.acc_busy += busy; fmst.frame_acc += busy; fmst.nmarks++;
+		if (fm_ncur < 32) {
+			fm_cur[fm_ncur].busy = busy; fm_cur[fm_ncur].lat = e->done - e->submit; fm_cur[fm_ncur].idle = idle; fm_cur[fm_ncur].present = e->present;
+			memcpy(fm_cur[fm_ncur].tag, e->tag, sizeof fm_cur[fm_ncur].tag);
+			fm_ncur++;
+		}
 		{ static int tr = -1; if (tr < 0) { const char *te = getenv("RECOMP_GPU_FENCE_TRACE"); tr = te && *te && *te != '0'; }
 		  if (tr) fprintf(stderr, "    gpu fence mark %u%s: busy %.2f ms, submit->done %.2f ms, idle before %.2f ms [f%llu %s]\n", fmst.nmarks, e->present ? " (present)" : "", busy / 1e3, (e->done - e->submit) / 1e3, idle / 1e3, (unsigned long long)e->frame, e->tag); }
-		if (e->present) { uint64_t lat = e->done - e->submit; fmst.acc_lat += lat; if (lat > fmst.max_lat) fmst.max_lat = lat; if (fmst.frame_acc > fmst.max_frame) fmst.max_frame = fmst.frame_acc; fmst.frame_acc = 0; fmst.nframes++; }
+		if (e->present) {
+			uint64_t lat = e->done - e->submit; fmst.acc_lat += lat; if (lat > fmst.max_lat) fmst.max_lat = lat; if (fmst.frame_acc > fmst.max_frame) fmst.max_frame = fmst.frame_acc; fmst.frame_acc = 0; fmst.nframes++;
+			fm_nlast = fm_ncur; memcpy(fm_last, fm_cur, (size_t)fm_nlast * sizeof fm_last[0]); fm_ncur = 0;
+		}
 		SDL_ReleaseGPUFence(gpu(), e->f); e->f = 0; e->state = 0;
 		fm_r = (fm_r + 1) % NFM;
 	}
@@ -6469,6 +6631,12 @@ static void fence_stats_report(const char *why) {
 	fprintf(stderr, "    gpu fence (%s): %u frames done, gpu busy %.1f ms/frame (max %.1f), %.0f%% of %.2f s busy (%u marks), present submit->done latency avg %.1f ms (max %.1f), frames in flight at present avg %.2f (max %llu)\n",
 	        why, fmst.nframes, fmst.nframes ? fmst.acc_busy / 1e3 / fmst.nframes : fmst.acc_busy / 1e3, fmst.max_frame / 1e3, now > fmst.last_report ? 100.0 * fmst.acc_busy / (double)(now - fmst.last_report) : 0.0, (now - fmst.last_report) / 1e6, fmst.nmarks,
 	        fmst.nframes ? fmst.acc_lat / 1e3 / fmst.nframes : 0.0, fmst.max_lat / 1e3, fmst.npresent ? (double)fmst.acc_inflight / fmst.npresent : 0.0, (unsigned long long)fmst.max_inflight);
+	pthread_mutex_lock(&fm_m);
+	for (int i = 0; i < fm_nlast; i++) {
+		fprintf(stderr, "      fence[%2d]%s: busy %5.2f ms (lat %5.2f ms, idle %5.2f ms) | %s\n",
+		        i, fm_last[i].present ? " [P]" : "", fm_last[i].busy / 1e3, fm_last[i].lat / 1e3, fm_last[i].idle / 1e3, fm_last[i].tag);
+	}
+	pthread_mutex_unlock(&fm_m);
 	fmst.last_report = now; fmst.acc_busy = fmst.max_frame = fmst.acc_lat = fmst.max_lat = fmst.acc_inflight = fmst.max_inflight = 0; fmst.nframes = fmst.nmarks = fmst.npresent = 0;
 }
 static void fence_stats_present(void) {
@@ -6491,7 +6659,7 @@ void gfx_gpu_fence_stats_finish(void) {
 static void apply_render_scale(int n) {
 	batch_flush("render scale change"); readbacks_complete(0, ~0u);
 	for (int i = 0; i < ntargets; i++) { TargetEntry *e = &targets[i]; if (e->gpu_dirty) { sync_why = "(render scale change)"; target_download_to_guest(e); } target_release(e); }
-	ntargets = 0;
+	ntargets = 0; tgt_bounds_dirty = 1;
 	target_release(&scratch_entry); memset(&scratch_entry, 0, sizeof scratch_entry);
 	for (int i = 0; i < MAXDEPTHG; i++) {
 		DepthEntry *d = &depthsg[i];
@@ -6682,12 +6850,12 @@ static void video_frame(TargetEntry *e) {
 
 void gfx_gpu_present(uint32_t base, uint32_t width, uint32_t height, uint32_t pitch, uint32_t format) {
 	fsr_update();   /* (FSR's setting, once a frame) */
-	static int stats = -1; if (stats < 0) stats = getenv("RECOMP_GPU_STATS") != 0;
+	static int stats = -1; if (stats < 0) { const char *e = getenv("RECOMP_GPU_STATS"); stats = e && *e ? atoi(e) : 0; if (stats < 0) stats = 0; }
 	render_scale_init();
 	hud_note_present(base);
 	if (gpu()) { batch_flush("present"); readbacks_complete_at_present(); vis_complete(0); }   /* normally empty: the scene's end flushed; the CPU reads its readbacks from the next frame on */
 	if (gpu() && fence_stats_on()) fence_stats_present();
-	if (stats) {
+	if (stats && (gpu_frame_no % (uint64_t)stats) == 0) {
 		fprintf(stderr, "    gpu stats: frame %llu: %u draws on the GPU (%llu indices), %u on the software path this frame, %u skipped (building), %u readbacks, tables %d shaders %d pipelines", (unsigned long long)gpu_frame_no, n_gpu_draws, (unsigned long long)n_gpu_indices, n_fallback, n_async_skips, n_readbacks, nshaders, npipelines); n_readbacks = 0; n_gpu_indices = 0; if (!hitch_log()) n_async_skips = 0;
 		for (int i = 0; i < n_fallback_why; i++) fprintf(stderr, "%s %u %s", i ? "," : ":", fallback_why[i].n, fallback_why[i].why);
 		fprintf(stderr, "\n    gpu time: %.1f ms = setup %.1f + vertex fetch %.1f (%u ring wraps) + shaders %.1f (%u built) + pipelines %.1f + vertex upload %.1f + texture binding %.1f (hash %.1f, upload %.1f [%u textures, %u as BC blocks], target sync %.1f, views %.1f) + scene target upload %.1f + pass %.1f + submit %.1f + other %.1f [map %.1f acquire %.1f]\n",

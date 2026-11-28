@@ -296,6 +296,13 @@ def main(argv):
         AVCODEC = ["-DRECOMP_AVCODEC"] + out_of(["pkg-config", "--cflags", "--libs", "libavcodec", "libavutil"])
     elif WIN and os.path.isfile(os.path.join(WT, "ffmpeg", "lib", "libavcodec.a")):   # Windows: the toolchain's static H.264-only FFmpeg (runtime/platform/win/setup-toolchain.sh)
         AVCODEC = ["-DRECOMP_AVCODEC", "-I" + os.path.join(WT, "ffmpeg", "include"), os.path.join(WT, "ffmpeg", "lib", "libavcodec.a"), os.path.join(WT, "ffmpeg", "lib", "libavutil.a"), "-lole32", "-luser32", "-lbcrypt"]
+    elif SW2 and os.path.isfile(os.path.join(DKP, "portlibs", "switch", "lib", "libavcodec.a")):
+        # Switch 2: devkitPro's Switch 1 portlibs carry FFmpeg 7.1 (libavcodec 61.19.100, plain AArch64 ABI).
+        sw_lib = os.path.join(DKP, "portlibs", "switch", "lib")
+        AVCODEC = ["-DRECOMP_AVCODEC", "-I" + os.path.join(DKP, "portlibs", "switch", "include")] + [
+            os.path.join(sw_lib, a) for a in ("libavcodec.a", "libswresample.a", "libavutil.a", "libdav1d.a", "libbz2.a")
+            if os.path.isfile(os.path.join(sw_lib, a))
+        ]
     # libcurl: SceHttp (http.c) -- a game's HTTPS to its own (or a community) server; without it the HTTP calls stay stubs
     CURL = [] if SW2 else (["-DRECOMP_CURL"] + out_of(["pkg-config", "--cflags", "--libs", "libcurl"]) if not WIN and not LT and not MT and pkg_exists("libcurl") else [])   # (none in the Linux install's toolchain: stubs, as on Windows; on Switch 2 the host's pkg-config would hand a Linux libcurl.a to the cross linker)
     if MT: CURL = ["-DRECOMP_CURL", "-lcurl"]   # (macOS's own libcurl, its headers in the SDK)

@@ -1005,6 +1005,122 @@ void gfx_decode_texture_rgba8(const GfxTexture *t, uint8_t *out) {
 			for (int i = 0; i < 4; i++) p[i] = m[sw][i] < 0 ? 255 : c[m[sw][i]];
 		}
 		fast = 1;
+	} else if ((base == 0x90000000u || base == 0x91000000u || base == 0x92000000u) && t->data) {
+		/* Fast integer/LUT YUV420P2, YUV420P3 and YUV422 -> RGBA8: matches yuv_texel's BT.601 CSC0/CSC1
+		 * equations without per-pixel float math or guest-address checks (~40x faster for 960x544 movies). */
+		uint32_t st = (uint32_t)tex_stride(t), th = t->height ? t->height : 1;
+		/* Zero-initialized YUV memory (before avPlayer writes frame 0) decodes Y=0,U=0,V=0 as bright green;
+		 * real black video has U=128, V=128, so an all-zero YUV buffer is always uninitialized -> black. */
+		int all_zero = 1;
+		if (base == 0x92000000u) {
+			for (uint32_t y = 0; y < h && all_zero; y++) {
+				const uint8_t *row = G(t->data + y * st * 2);
+				for (uint32_t x = 0; x < w * 2; x++) if (row[x]) { all_zero = 0; break; }
+			}
+		} else {
+			uint32_t c_base = t->data + st * th, cst = st / 2, plane = cst * ((th + 1) / 2), cw = (w + 1) / 2;
+			for (uint32_t y = 0; y < h && all_zero; y++) {
+				const uint8_t *yrow = G(t->data + y * st);
+				for (uint32_t x = 0; x < w; x++) if (yrow[x]) { all_zero = 0; break; }
+			}
+			for (uint32_t cy = 0; cy < (h + 1) / 2 && all_zero; cy++) {
+				if (base == 0x91000000u) {
+					const uint8_t *arow = G(c_base + cy * cst), *brow = G(c_base + plane + cy * cst);
+					for (uint32_t x = 0; x < cw; x++) if (arow[x] | brow[x]) { all_zero = 0; break; }
+				} else {
+					const uint8_t *crow = G(c_base + cy * st);
+					for (uint32_t x = 0; x < cw * 2; x++) if (crow[x]) { all_zero = 0; break; }
+				}
+			}
+		}
+		if (all_zero) {
+			for (size_t i = 0, n = (size_t)w * h; i < n; i++) {
+				out[4 * i + 0] = 0; out[4 * i + 1] = 0; out[4 * i + 2] = 0; out[4 * i + 3] = 255;
+			}
+			return;
+		}
+		int full = (base == 0x92000000u) ? (sw >= 4) : (sw >= 2);
+		int32_t y_tab[256], rv_tab[256], gu_tab[256], gv_tab[256], bu_tab[256];
+		for (int i = 0; i < 256; i++) {
+			float Y = full ? i / 255.f : (i - 16) * (1.f / 219.f);
+			float C = full ? (i - 128) / 255.f : (i - 128) * (1.f / 224.f);
+			float fy = Y * 255.f * 65536.f;
+			float frv = 1.402f * C * 255.f * 65536.f;
+			float fgu = -0.344136f * C * 255.f * 65536.f;
+			float fgv = -0.714136f * C * 255.f * 65536.f;
+			float fbu = 1.772f * C * 255.f * 65536.f;
+			y_tab[i] = (int32_t)(fy + (fy >= 0 ? 0.5f : -0.5f)) + 32768;
+			rv_tab[i] = (int32_t)(frv + (frv >= 0 ? 0.5f : -0.5f));
+			gu_tab[i] = (int32_t)(fgu + (fgu >= 0 ? 0.5f : -0.5f));
+			gv_tab[i] = (int32_t)(fgv + (fgv >= 0 ? 0.5f : -0.5f));
+			bu_tab[i] = (int32_t)(fbu + (fbu >= 0 ? 0.5f : -0.5f));
+		}
+		#define CLAMP8(v) ((uint8_t)((v) <= 0 ? 0 : (v) >= 255 ? 255 : (v)))
+		if (base == 0x92000000u) {
+			for (uint32_t y = 0; y < h; y++) {
+				const uint8_t *row = G(t->data + y * st * 2);
+				uint8_t *dst = out + 4u * y * w;
+				for (uint32_t x = 0; x < w; x += 2) {
+					const uint8_t *q = row + x * 2;
+					uint8_t b0 = q[0], b1 = q[1], b2 = q[2], b3 = q[3];
+					uint8_t yy0, yy1, uu, vv;
+					switch (sw & 3) {
+					case 0: yy0 = b0; uu = b1; yy1 = b2; vv = b3; break;
+					case 1: yy0 = b0; vv = b1; yy1 = b2; uu = b3; break;
+					case 2: uu = b0; yy0 = b1; vv = b2; yy1 = b3; break;
+					default: vv = b0; yy0 = b1; uu = b2; yy1 = b3; break;
+					}
+					int32_t rv = rv_tab[vv], guv = gu_tab[uu] + gv_tab[vv], bu = bu_tab[uu];
+					int32_t Y0 = y_tab[yy0];
+					dst[0] = CLAMP8((Y0 + rv) >> 16); dst[1] = CLAMP8((Y0 + guv) >> 16); dst[2] = CLAMP8((Y0 + bu) >> 16); dst[3] = 255;
+					if (x + 1 < w) {
+						int32_t Y1 = y_tab[yy1];
+						dst[4] = CLAMP8((Y1 + rv) >> 16); dst[5] = CLAMP8((Y1 + guv) >> 16); dst[6] = CLAMP8((Y1 + bu) >> 16); dst[7] = 255;
+					}
+					dst += 8;
+				}
+			}
+		} else {
+			uint32_t c_base = t->data + st * th, cst = st / 2, plane = cst * ((th + 1) / 2);
+			int cb_first = (sw & 1) != 0;
+			for (uint32_t y = 0; y < h; y++) {
+				const uint8_t *yrow = G(t->data + y * st);
+				uint32_t cy = y >> 1;
+				uint8_t *dst = out + 4u * y * w;
+				if (base == 0x91000000u) {
+					const uint8_t *arow = G(c_base + cy * cst), *brow = G(c_base + plane + cy * cst);
+					for (uint32_t x = 0; x < w; x += 2) {
+						uint32_t cx = x >> 1;
+						uint8_t a = arow[cx], b = brow[cx];
+						uint8_t uu = cb_first ? a : b, vv = cb_first ? b : a;
+						int32_t rv = rv_tab[vv], guv = gu_tab[uu] + gv_tab[vv], bu = bu_tab[uu];
+						int32_t Y0 = y_tab[yrow[x]];
+						dst[0] = CLAMP8((Y0 + rv) >> 16); dst[1] = CLAMP8((Y0 + guv) >> 16); dst[2] = CLAMP8((Y0 + bu) >> 16); dst[3] = 255;
+						if (x + 1 < w) {
+							int32_t Y1 = y_tab[yrow[x + 1]];
+							dst[4] = CLAMP8((Y1 + rv) >> 16); dst[5] = CLAMP8((Y1 + guv) >> 16); dst[6] = CLAMP8((Y1 + bu) >> 16); dst[7] = 255;
+						}
+						dst += 8;
+					}
+				} else {
+					const uint8_t *crow = G(c_base + cy * st);
+					for (uint32_t x = 0; x < w; x += 2) {
+						uint8_t a = crow[x], b = crow[x + 1];
+						uint8_t uu = cb_first ? a : b, vv = cb_first ? b : a;
+						int32_t rv = rv_tab[vv], guv = gu_tab[uu] + gv_tab[vv], bu = bu_tab[uu];
+						int32_t Y0 = y_tab[yrow[x]];
+						dst[0] = CLAMP8((Y0 + rv) >> 16); dst[1] = CLAMP8((Y0 + guv) >> 16); dst[2] = CLAMP8((Y0 + bu) >> 16); dst[3] = 255;
+						if (x + 1 < w) {
+							int32_t Y1 = y_tab[yrow[x + 1]];
+							dst[4] = CLAMP8((Y1 + rv) >> 16); dst[5] = CLAMP8((Y1 + guv) >> 16); dst[6] = CLAMP8((Y1 + bu) >> 16); dst[7] = 255;
+						}
+						dst += 8;
+					}
+				}
+			}
+		}
+		#undef CLAMP8
+		fast = 1;
 	} else if ((base == 0x80000000u || base == 0x81000000u || base == 0x82000000u || base == 0x83000000u) && !pvrtc_slow()) {
 		/* PVRTC / PVRTC-II: the whole level decoded cell by cell (pvrtc_decode_image, the software
 		 * renderer's own texcache decode) instead of texel by texel through texel() -> pvrtc_texel ->

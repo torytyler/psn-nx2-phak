@@ -824,6 +824,11 @@ static void h_ctrl_peek(Cpu *c) { ctrl_peek(c, 0); }
  * for a whole vblank, the main loop ran at half rate and its menu froze. RECOMP_READ_NOWAIT=1:
  * the old behaviour (every Read returns at once) for comparison. */
 static __thread uint64_t ctrl_read_edge[4], touch_read_edge[2];
+void display_thread_reset(void) {
+	vb_mine = 0; vb_joined = 0; reads_in_row = 0; setbuf_latched = 0; vb_last_target = 0;
+	memset(ctrl_read_edge, 0, sizeof ctrl_read_edge);
+	memset(touch_read_edge, 0, sizeof touch_read_edge);
+}
 static void read_wait(uint64_t *last) {
 	static int nowait = -1; if (nowait < 0) nowait = getenv("RECOMP_READ_NOWAIT") != 0;
 	if (nowait) return;

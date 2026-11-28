@@ -417,6 +417,15 @@ static void maybe_tick(uint64_t now) {
 		last_report_us = now;
 		fprintf(stderr, "    metrics: %.1f fps (frame %.1f/%.1f/%.1f ms avg/max/1%%low)  speed %.2fx  window %.1f fps  %s: %u scenes %u draws (%u gpu %u sw)  render %.1f ms present %.1f ms  cpu %.0f%% (%d threads)  audio %u ms queued (%u ports), %u underruns\n",
 		        fps, avg_ms, max_ms, low1_ms, speed, wfps, backend, scenes, draws, gd, fd, render_ms, present_ms, cpu, threads, am, ap, au);
+		static int load_sec;
+		if (fps > 1.0 && scenes <= 6 && draws <= 40) {
+			if (++load_sec >= 15 && (load_sec - 15) % 10 == 0) {
+				extern void kernel_dump_live_threads(void);
+				kernel_dump_live_threads();
+			}
+		} else {
+			load_sec = 0;
+		}
 	}
 	pthread_mutex_unlock(&mx);
 }

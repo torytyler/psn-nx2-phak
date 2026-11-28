@@ -1,10 +1,6 @@
 /*
- * Project Nativ's look, shared by the launcher (launcher/hub.cpp) and the in-game overlay (host/overlay.cpp): one
- * palette (a dark slate ground, warm off-white text, the amber the in-game badges use as the accent), the
- * system's own UI face, the logo (drawn, so it's sharp at any size: assets/brand/make.py's geometry), and the
- * few controls both draw the same way -- the one primary button a view offers, a segmented choice, status
- * dots, and settings rows (a label with a line of explanation on the left, its control on the right).
- * Header-only C++ over Dear ImGui.
+ * psn-nx2-phak's look for the in-game overlay (host/overlay.cpp): deep dark slate ground,
+ * cool off-white text, sky blue accents. Header-only C++ over Dear ImGui.
  */
 #ifndef ATIV_UI_THEME_H
 #define ATIV_UI_THEME_H
@@ -14,9 +10,9 @@
 #include <sys/stat.h>
 
 namespace ui {
-inline const ImVec4 bg(0.071f, 0.078f, 0.098f, 1), surface(0.102f, 0.114f, 0.141f, 1), card(0.125f, 0.141f, 0.173f, 1),
-	card_hi(0.149f, 0.168f, 0.204f, 1), border(0.173f, 0.192f, 0.231f, 1), text(0.914f, 0.902f, 0.875f, 1), muted(0.565f, 0.592f, 0.639f, 1),
-	accent(0.941f, 0.706f, 0.298f, 1), accent_hi(0.961f, 0.773f, 0.424f, 1), accent_ink(0.10f, 0.08f, 0.04f, 1),
+inline const ImVec4 bg(0.035f, 0.043f, 0.063f, 1), surface(0.055f, 0.067f, 0.098f, 1), card(0.078f, 0.098f, 0.141f, 1),
+	card_hi(0.106f, 0.133f, 0.192f, 1), border(0.141f, 0.180f, 0.255f, 1), text(0.925f, 0.949f, 0.980f, 1), muted(0.541f, 0.608f, 0.710f, 1),
+	accent(0.220f, 0.741f, 0.973f, 1), accent_hi(0.490f, 0.827f, 0.988f, 1), accent_ink(0.02f, 0.06f, 0.10f, 1),
 	ready(0.345f, 0.761f, 0.545f, 1), warn(0.910f, 0.639f, 0.239f, 1), error(0.898f, 0.376f, 0.353f, 1);
 inline ImVec4 with_alpha(const ImVec4 &c, float a) { return ImVec4(c.x, c.y, c.z, c.w * a); }
 inline ImU32 u32(const ImVec4 &c, float a = 1) { return ImGui::GetColorU32(with_alpha(c, a)); }
@@ -35,15 +31,15 @@ inline void apply(float font_size, float scale) {
 	ImVec4 *c = st.Colors;
 	c[ImGuiCol_Text] = text; c[ImGuiCol_TextDisabled] = muted; c[ImGuiCol_WindowBg] = bg; c[ImGuiCol_ChildBg] = ImVec4(0, 0, 0, 0);
 	c[ImGuiCol_PopupBg] = surface; c[ImGuiCol_Border] = border; c[ImGuiCol_FrameBg] = card; c[ImGuiCol_FrameBgHovered] = card_hi;
-	c[ImGuiCol_FrameBgActive] = card_hi; c[ImGuiCol_Button] = card_hi; c[ImGuiCol_ButtonHovered] = ImVec4(0.20f, 0.22f, 0.27f, 1);
-	c[ImGuiCol_ButtonActive] = ImVec4(0.24f, 0.26f, 0.32f, 1); c[ImGuiCol_Header] = card_hi; c[ImGuiCol_HeaderHovered] = ImVec4(0.20f, 0.22f, 0.27f, 1);
-	c[ImGuiCol_HeaderActive] = ImVec4(0.24f, 0.26f, 0.32f, 1); c[ImGuiCol_Separator] = border; c[ImGuiCol_SeparatorHovered] = border;
+	c[ImGuiCol_FrameBgActive] = card_hi; c[ImGuiCol_Button] = card_hi; c[ImGuiCol_ButtonHovered] = ImVec4(0.14f, 0.18f, 0.26f, 1);
+	c[ImGuiCol_ButtonActive] = ImVec4(0.18f, 0.24f, 0.34f, 1); c[ImGuiCol_Header] = card_hi; c[ImGuiCol_HeaderHovered] = ImVec4(0.14f, 0.18f, 0.26f, 1);
+	c[ImGuiCol_HeaderActive] = ImVec4(0.18f, 0.24f, 0.34f, 1); c[ImGuiCol_Separator] = border; c[ImGuiCol_SeparatorHovered] = border;
 	c[ImGuiCol_CheckMark] = accent; c[ImGuiCol_SliderGrab] = accent; c[ImGuiCol_SliderGrabActive] = accent_hi; c[ImGuiCol_TextLink] = accent;
 	c[ImGuiCol_TitleBg] = surface; c[ImGuiCol_TitleBgActive] = surface; c[ImGuiCol_MenuBarBg] = surface; c[ImGuiCol_Tab] = card;
 	c[ImGuiCol_TabHovered] = card_hi; c[ImGuiCol_TabSelected] = card_hi; c[ImGuiCol_TabSelectedOverline] = accent;
 	c[ImGuiCol_TableHeaderBg] = card; c[ImGuiCol_TableBorderLight] = border; c[ImGuiCol_TableBorderStrong] = border;
 	c[ImGuiCol_TableRowBg] = ImVec4(0, 0, 0, 0); c[ImGuiCol_TableRowBgAlt] = ImVec4(1, 1, 1, 0.025f);
-	c[ImGuiCol_ModalWindowDimBg] = ImVec4(0.02f, 0.02f, 0.03f, 0.72f); c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
+	c[ImGuiCol_ModalWindowDimBg] = ImVec4(0.01f, 0.015f, 0.025f, 0.78f); c[ImGuiCol_ScrollbarBg] = ImVec4(0, 0, 0, 0);
 	c[ImGuiCol_ScrollbarGrab] = card_hi; c[ImGuiCol_NavCursor] = accent; c[ImGuiCol_ResizeGrip] = ImVec4(0, 0, 0, 0);
 	st.ScaleAllSizes(scale);
 }

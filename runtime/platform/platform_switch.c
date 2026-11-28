@@ -51,14 +51,13 @@ __attribute__((constructor)) static void sw2_log_open(void)
 {
 	mkdir("/switch", 0777);
 	mkdir(SW2_DIR, 0777);
-	FILE *f = fopen(SW2_LOG, "w");
-	if (!f) {
+	if (!freopen(SW2_LOG, "w", stderr)) {
 		return;
 	}
-	setvbuf(f, NULL, _IONBF, 0);
-	dup2(fileno(f), 1);
-	dup2(fileno(f), 2);
-	fprintf(stderr, "=== Phantasy Star Nova -- Switch 2 (kaiHEN, libounce, OunceVK) ===\n");
+	setvbuf(stderr, NULL, _IOLBF, 8192);
+	dup2(fileno(stderr), 1);
+	setvbuf(stdout, NULL, _IOLBF, 8192);
+	fprintf(stderr, "=== Phantasy Star Nova Recomp - Switch 2 (by phak) [psn-nx2-phak] ===\n");
 	fprintf(stderr, "[host] build %s %s, applet %d, %d cores, guest fs %s\n",
 	        __DATE__, __TIME__, (int)appletGetAppletType(), plat_cpu_count(),
 	        getenv("RECOMP_FS") ? getenv("RECOMP_FS") : "(none)");
@@ -72,13 +71,99 @@ __attribute__((constructor)) static void sw2_log_open(void)
 	  if (next && *next && envHasNextLoad()) envSetNextLoad(next, next); }
 }
 
+static u32 sw2_apm_original;
+static int sw2_apm_applied;
+static int sw2_apm_started;
+
+static int sw2_read_clocks(u32 *gpu_hz, u32 *mem_hz)
+{
+	*gpu_hz = 0; *mem_hz = 0;
+	if (R_FAILED(clkrstInitialize())) return 0;
+	int ok = 1;
+	ClkrstSession s;
+	if (R_SUCCEEDED(clkrstOpenSession(&s, PcvModuleId_GPU, 3))) {
+		ok &= R_SUCCEEDED(clkrstGetClockRate(&s, gpu_hz));
+		clkrstCloseSession(&s);
+	} else ok = 0;
+	if (R_SUCCEEDED(clkrstOpenSession(&s, PcvModuleId_EMC, 3))) {
+		ok &= R_SUCCEEDED(clkrstGetClockRate(&s, mem_hz));
+		clkrstCloseSession(&s);
+	} else ok = 0;
+	clkrstExit();
+	return ok;
+}
+
+static void *sw2_apm_thread(void *arg)
+{
+	(void)arg;
+	if (R_FAILED(apmInitialize())) {
+		fprintf(stderr, "[apm] apm unavailable; clocks unchanged\n");
+		return NULL;
+	}
+	ApmPerformanceMode mode = ApmPerformanceMode_Invalid;
+	if (R_FAILED(apmGetPerformanceMode(&mode)) || mode != ApmPerformanceMode_Normal) {
+		fprintf(stderr, "[apm] not in handheld mode (%d); clocks unchanged\n", (int)mode);
+		return NULL;
+	}
+	u32 gpu0 = 0, mem0 = 0;
+	if (!sw2_read_clocks(&gpu0, &mem0)) {
+		fprintf(stderr, "[apm] clkrst unavailable; clocks unchanged\n");
+		return NULL;
+	}
+	if (gpu0 >= 460000000u) {
+		fprintf(stderr, "[apm] handheld GPU already %.1f MHz (mem %.1f MHz); unchanged\n", gpu0 / 1e6, mem0 / 1e6);
+		return NULL;
+	}
+	u32 orig = 0;
+	int has_orig = R_SUCCEEDED(apmGetPerformanceConfiguration(mode, &orig));
+	const u32 cfg = 0x92220008u;   /* official handheld GPU 460.8 MHz / mem 1331.2 MHz profile */
+	if (R_FAILED(apmSetPerformanceConfiguration(mode, cfg))) {
+		fprintf(stderr, "[apm] configuration %#x unavailable\n", cfg);
+		return NULL;
+	}
+	if (has_orig) {
+		sw2_apm_original = orig;
+		__atomic_store_n(&sw2_apm_applied, 1, __ATOMIC_RELEASE);
+	}
+	u32 gpu1 = 0, mem1 = 0;
+	int mem_ok = 1;
+	for (int i = 0; i < 10; i++) {
+		svcSleepThread(150000000LL);
+		if (!sw2_read_clocks(&gpu1, &mem1)) { mem_ok = 0; break; }
+		u32 d = mem1 > mem0 ? mem1 - mem0 : mem0 - mem1;
+		if (d > 20000000u) { mem_ok = 0; break; }
+	}
+	if (!mem_ok) {
+		if (has_orig) apmSetPerformanceConfiguration(mode, orig);
+		__atomic_store_n(&sw2_apm_applied, 0, __ATOMIC_RELEASE);
+		fprintf(stderr, "[apm] %#x moved memory clock (%.1f -> %.1f MHz); reverted\n", cfg, mem0 / 1e6, mem1 / 1e6);
+		return NULL;
+	}
+	fprintf(stderr, "[apm] handheld GPU %.1f -> %.1f MHz, mem %.1f -> %.1f MHz (cfg %#x, was %#x)\n",
+	        gpu0 / 1e6, gpu1 / 1e6, mem0 / 1e6, mem1 / 1e6, cfg, orig);
+	return NULL;
+}
+
+static void sw2_apm_restore(void)
+{
+	if (__atomic_exchange_n(&sw2_apm_applied, 0, __ATOMIC_ACQ_REL)) {
+		apmSetPerformanceConfiguration(ApmPerformanceMode_Normal, sw2_apm_original);
+		apmExit();
+	}
+}
+
 void plat_exit(int rc)
 {
+	extern void kernel_shutdown(void);
+	kernel_shutdown();
+	sw2_apm_restore();
 	/* Where the console goes next. A NRO cannot just return: the loader keeps the process alive and the
 	 * GPU/window state has to be handed over properly. SW2_NEXT_LOAD (env.txt) names the program; the dev
 	 * loop points it at the SSH server, so the session that launched us can fetch this log. */
 	const char *next = getenv("SW2_NEXT_LOAD");
 	fprintf(stderr, "[host] exiting (%d), next load: %s\n", rc, next && *next ? next : "(none)");
+	fflush(stderr);
+	fflush(stdout);
 	if (next && *next && envHasNextLoad()) {
 		envSetNextLoad(next, next);
 	}
@@ -190,6 +275,9 @@ void plat_sleep_ns(uint64_t ns)
 
 void plat_gpu_cache_private(void)
 {
-	/* NVIDIA's per-exe-name shader cache is a Windows driver detail; OunceVK's cache lives where the
-	 * app puts it (gfx_gpu.c's own path). */
+	/* Boost handheld GPU clock to 460.8 MHz via apm (same safe profile as Lost Odyssey Switch 2). */
+	if (!__atomic_exchange_n(&sw2_apm_started, 1, __ATOMIC_ACQ_REL)) {
+		pthread_t t;
+		if (!pthread_create(&t, NULL, sw2_apm_thread, NULL)) pthread_detach(t);
+	}
 }
