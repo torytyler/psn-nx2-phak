@@ -14,9 +14,11 @@ The PS Vita release of *Phantasy Star Nova* (`PCSG00351`) is statically recompil
 | --- | --- |
 | Console / OS | Nintendo Switch 2, Horizon OS `23.0.1` |
 | Homebrew Environment | `kaiHEN` (title takeover) |
-| Display Mode | Handheld mode tested only (docked untested) |
+| Display Mode | Handheld and Docked (both run smoothly at native Vita resolution) |
 | Game / Language | Japanese (`PCSG00351`, update `1.05`) tested only |
 | Performance | Solid **60 FPS** at native Vita resolution (`960×544`, `render_scale = 1`) |
+
+> **Resolution note:** `1080p` (`render_scale = 2`) could not be optimized to a locked 60 FPS on the current GPU path, so native Vita resolution (`960×544`, `render_scale = 1`) at **60 FPS** is the best available configuration for now.
 
 ## Prerequisites
 
