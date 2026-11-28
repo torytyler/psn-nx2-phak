@@ -1580,11 +1580,12 @@ static void build_closed(void) {
 	if (g_has_window) {
 		if (!g_toast_checked) {   /* the hint, once per game, on this overlay's first windowed frame */
 			g_toast_checked = true;
+#ifdef __SWITCH2__
+			if (!settings_has("touch_intro_shown")) { settings_set_int("touch_intro_shown", 1); settings_save(); }
+			if (!settings_has("menu_hint_shown")) { g_toast_until = t + TOAST_S; overlay_toast_titled("Menu", "Press [Minus+Plus] or [Home] for psn-nx2-phak menu", TOAST_S); settings_set_int("menu_hint_shown", 1); settings_save(); }
+#else
 			if (!settings_has("touch_intro_shown")) {   /* the player's first game: the touch card first (it says where the menu is too) */
 				g_intro = true; settings_set_int("menu_hint_shown", 1); settings_save(); g_paused = true; apply_pause();
-#ifdef __SWITCH2__
-			} else if (!settings_has("menu_hint_shown")) { g_toast_until = t + TOAST_S; overlay_toast_titled("Menu", "Press [Minus+Plus] or [Home] for psn-nx2-phak menu", TOAST_S); settings_set_int("menu_hint_shown", 1); settings_save(); }
-#else
 			} else if (!settings_has("menu_hint_shown")) { g_toast_until = t + TOAST_S; overlay_toast_titled("Menu", "Move the mouse to the top, or press [F10] or the PS button", TOAST_S); settings_set_int("menu_hint_shown", 1); settings_save(); }
 #endif
 		}

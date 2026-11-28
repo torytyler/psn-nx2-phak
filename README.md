@@ -107,3 +107,5 @@ Launch `game_switch2.nro` through hbmenu under `kaiHEN` title takeover.
 - **Minus + Plus** (or **Home**): Open/close the `psn-nx2-phak` in-game menu
 - **L1 + Left Stick + A/B**: Simulate Vita front touchscreen cursor
 - **Right Stick / Face Buttons / Triggers**: Mapped 1:1 to Vita controls
+
+made with <3 - pko + google hydrogen!
