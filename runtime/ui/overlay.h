@@ -84,6 +84,15 @@ void overlay_set_gamepad(SDL_Gamepad *pad);
  * why both the GPU-presented and the software path's blit land in the same swapchain texture first. */
 void overlay_frame(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *target, uint32_t w, uint32_t h, double dt_s);
 
+/* the boot card (window.c): what the console shows while the guest has not presented a frame yet. On a console
+ * that is the whole of a slow start -- core loading, the shader warm-up and the guest's own program registration
+ * all happen before its first draw -- and without this the swapchain is cleared and nothing else, so the screen
+ * is black with no way to tell a slow start from a hang. Drawn with LOAD over the caller's cleared swapchain, the
+ * same way overlay_marks is: `seconds` is how long the window has been up (the card does not appear at all under
+ * 0.35 s, so a fast start never flashes it); it shows the shader prep progress when there is one. window.c stops
+ * calling this the moment it has a guest frame, so nothing has to turn it off. */
+void overlay_boot_frame(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *target, uint32_t w, uint32_t h, double dt_s, double seconds);
+
 /* the gamepad-touch markers (window.c): where the bumper cursor and the touchpad's fingers touch, on
  * the picture, while the menu is closed -- x, y in window points; rear (orange) or front (blue);
  * pressed fills it; cursor adds a crosshair. rear_rect (x, y, w, h in window points, or w 0) outlines

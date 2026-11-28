@@ -34,6 +34,7 @@ __thread uint64_t recomp_excl_val64;   /* ldrexd/strexd */
 __thread uint32_t recomp_tpidruro;      /* the guest thread's TLS pointer */
 static pthread_mutex_t host_lock = PTHREAD_MUTEX_INITIALIZER;   /* the allocator and the call log */
 static uint64_t ncalls, budget = 200000, nlog = 400, log_from;
+int recomp_budget_hit;   /* the import budget is spent: window.c ends the run from its own loop (main thread) */
 
 /* the Vita runs user code in RunFast mode (flush-to-zero, default NaN): the same on each host
  * thread that runs guest code (the FP control register is per thread) */
@@ -412,7 +413,15 @@ void recomp_call_external(Cpu *c, uint32_t addr) {
 	if ((k <= nlog || (log_from && k >= log_from)) && log_frame_ok())
 		fprintf(stderr, "%6llu t%d %-40s %08x %08x %08x %08x lr %08x%s\n", (unsigned long long)k, my_last ? (int)(my_last - lasts) : -1,
 		        name, c->r[0], c->r[1], c->r[2], c->r[3], c->r[14], fn ? "" : "  (stub)");
-	if (budget && k >= budget) { summary("budget reached"); exit(0); }   /* (RECOMP_BUDGET=0: no cap) */
+	/* The budget ends the run. Not exit(0) from here: this is a guest thread inside an HLE call, and on Horizon
+	 * that tears the applet down from the wrong thread (the console shows an applet error instead of returning to
+	 * SW2_NEXT_LOAD). The window's own loop (window.c) sees this flag and ends the run from the main thread
+	 * through plat_exit, which is the documented teardown. Headless keeps the old path: nothing polls the flag. */
+	if (budget && k >= budget && !__atomic_load_n(&recomp_budget_hit, __ATOMIC_RELAXED)) {
+		extern int window_active(void);
+		__atomic_store_n(&recomp_budget_hit, 1, __ATOMIC_RELEASE);
+		if (!window_active()) { summary("budget reached"); exit(0); }
+	}
 	pthread_mutex_unlock(&host_lock);
 	uint32_t a0 = c->r[0], a1 = c->r[1], a2 = c->r[2], a3 = c->r[3];
 	/* no implementation and no module export: the call returns 0 -- or, for the device/network

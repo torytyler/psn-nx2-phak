@@ -1033,6 +1033,8 @@ void window_run(void *(*fn)(void *), void *arg) {
 	SDL_Gamepad *pad = pad_open(0);
 	int pad_back = 0, pad_start = 0, pad_combo_latch = 0;
 	uint64_t last_overlay_t = 0;
+	const uint64_t boot_t0 = now_us();   /* the boot card's clock (overlay_boot_frame): a console start draws nothing for a long time */
+	extern int recomp_budget_hit;   /* main.c: set when a run's import budget is spent (ends it from here) */
 	active = 1;
 	Game g = {fn, arg};
 	pthread_t t;
@@ -1447,6 +1449,11 @@ void window_run(void *(*fn)(void *), void *arg) {
 			}
 			was_open = open;
 		}
+		if (__atomic_load_n(&recomp_budget_hit, __ATOMIC_ACQUIRE)) {   /* main.c: the import budget is spent. End on this thread, not the guest's: plat_exit is the teardown libnx expects */
+			extern void host_summary(const char *why); extern void gfx_gpu_quit(void);
+			host_summary("budget reached"); gfx_gpu_quit();
+			extern void plat_exit(int rc) __attribute__((noreturn)); plat_exit(0);
+		}
 		if (overlay_wants_quit()) { extern void host_summary(const char *why); extern void gfx_gpu_quit(void); host_summary("window closed"); gfx_gpu_quit(); _exit(0); }
 		if (overlay_wants_capture()) { extern void gfxcap_request(void); gfxcap_request(); fprintf(stderr, "capture requested (overlay)\n"); }
 
@@ -1566,6 +1573,20 @@ void window_run(void *(*fn)(void *), void *arg) {
 			for (int i = 0; i < ST_FINGERS; i++) rear_in_play |= st_down[i] && st_port[i];
 			if (rear_in_play) { float x0, y0, x1, y1; touch_to_point(0, REAR_Y0, &x0, &y0); touch_to_point(1920, REAR_Y1 + 1, &x1, &y1); rear[0] = x0; rear[1] = y0; rear[2] = x1 - x0; rear[3] = y1 - y0; }
 			overlay_marks(cmd, swap, ww, wh, dt, mk, nm, rear);
+		}
+		/* no guest frame yet (and no software-backend frame either): clear the swapchain and show the boot card
+		 * instead of presenting nothing. A console start is minutes of loading, the shader warm-up and the
+		 * guest's own program registration before its first draw, and a black screen says nothing about whether
+		 * any of that is working. overlay_boot_frame draws nothing for the first 0.35 s, and this branch stops
+		 * running the moment there is a frame to present. Recorded before the submit below, like every other
+		 * draw into the swapchain. */
+		if (got_swap && swap && !gsrc && !src_tex) {
+			double bdt = last_overlay_t ? (double)(t_blit0 - last_overlay_t) / 1e6 : 1.0 / 60.0;
+			last_overlay_t = t_blit0;
+			SDL_GPUColorTargetInfo bct = { .texture = swap, .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_STORE, .clear_color = { 0.02f, 0.02f, 0.03f, 1.0f } };
+			SDL_GPURenderPass *brp = SDL_BeginGPURenderPass(cmd, &bct, 1, NULL);
+			if (brp) SDL_EndGPURenderPass(brp);
+			overlay_boot_frame(cmd, swap, ww, wh, bdt, (double)(now_us() - boot_t0) / 1e6);
 		}
 		frame_fence[frame_fi] = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd); frame_fi = (frame_fi + 1) % 3;   /* vsync via the swapchain paces this loop; the fence is for the poll above, frames_in_flight on */
 		if (wlock) gfx_lock_leave();

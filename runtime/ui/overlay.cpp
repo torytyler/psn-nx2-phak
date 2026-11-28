@@ -1878,6 +1878,47 @@ static void build_prep_corner(float w, float hgt, int done, int total) {
 	dl->AddLine(ImVec2(bx0, by), ImVec2(bx1, by), IM_COL32(255, 255, 255, 50), 2.0f);
 	if (total) dl->AddLine(ImVec2(bx0, by), ImVec2(bx0 + (bx1 - bx0) * done / total, by), ui::u32(ui::accent, 1.0f), 2.0f);
 }
+/* ---- the boot card (overlay.h's overlay_boot_frame): what the console shows before the guest has drawn ----
+ * A console start is: the core image and modules load, the shader warm-up runs, then the guest builds its own
+ * programs and draws its first frame. All of that is before any present, so the swapchain holds a cleared frame
+ * and nothing else: minutes of black with no way to say whether it is working or hung. This card is deliberately
+ * *not* the prep card (build_prep) -- that one owns input and pauses the game, which is meaningless before the
+ * game has started and would also have to be dismissed; this one is passive, and window.c stops calling it the
+ * frame a guest frame arrives. Numbers it can honestly show: the shader warm-up's progress (gfx_gpu_shader_prep),
+ * and how long the window has been up. */
+static double g_boot_secs; static char g_boot_note[256];
+static void build_boot(void) {
+	const ImGuiViewport *vp = ImGui::GetMainViewport(); const float em = ImGui::GetFontSize();
+	int done = 0, total = 0; double eta = -1; const int ps = gfx_gpu_shader_prep(&done, &total, &eta);
+	ImGui::GetBackgroundDrawList()->AddRectFilled(vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, vp->Pos.y + vp->Size.y), ui::u32(ui::bg, 1.0f));
+	const float cw = fminf(vp->Size.x - 2 * em, 28 * em);
+	ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x * 0.5f, vp->Pos.y + vp->Size.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+	ImGui::SetNextWindowSizeConstraints(ImVec2(cw, 0), ImVec2(cw, vp->Size.y - 2 * em));
+	ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(em * 1.4f, em * 1.2f));
+	ImGui::Begin("##bootcard", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_AlwaysAutoResize);
+	const char *game = std::getenv("RECOMP_GAME_NAME");
+	ui::heading(game && *game ? game : "Project Nativ", em * 1.35f);
+	ImGui::TextWrapped("Starting up on the console. Nothing has been drawn yet: this card is what the port shows meanwhile, so a slow start is not mistaken for a hang.");
+	if (ps == 1 && total > 0) {
+		char b[128];
+		snprintf(b, sizeof b, "Preparing shaders: %d of %d", done, total);
+		ImGui::TextUnformatted(b);
+		ImGui::ProgressBar(total > 0 ? (float)done / (float)total : 0.0f, ImVec2(-1, em * 0.5f), "");
+		if (eta > 0) ImGui::TextDisabled("about %.0f s left", eta);
+	} else {
+		ImGui::TextDisabled("Loading the game's data and starting its threads...");
+	}
+	if (g_boot_note[0]) ImGui::TextDisabled("%s", g_boot_note);
+	ImGui::TextDisabled("%.0f s   -   [Minus+Plus] opens the menu", g_boot_secs);
+	ImGui::End(); ImGui::PopStyleVar();
+}
+void overlay_boot_frame(SDL_GPUCommandBuffer *cmd, SDL_GPUTexture *target, uint32_t w, uint32_t h, double dt_s, double seconds) {
+	if (!g_ctx || !cmd || !target) return;
+	if (seconds < 0.35) return;   /* (a start that presents within a frame's worth: no card, and it never flashes) */
+	g_boot_secs = seconds;
+	render_frame(cmd, target, w, h, dt_s, g_has_window, build_boot);
+}
+
 static void build_prep(void) {
 	int done, total; double eta; int ps = 1;
 	if (g_prep_demo[0] >= 0) { done = g_prep_demo[0]; total = g_prep_demo[1]; eta = g_prep_demo[2]; }
