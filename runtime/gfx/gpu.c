@@ -342,7 +342,21 @@ static void h_release(Cpu *c) { RET(0); }   /* PVRSRVRelease */
 static void h_signal_wait(Cpu *c) {
 	extern void gfx_vis_settle(void); gfx_vis_settle();
 	extern void gxm_finish_poll(void); gxm_finish_poll();   /* (a Finish under way: its words checked again, gxm_sony.c) */
-	if (A0) WR32(A0, __atomic_load_n(&signal_counter, __ATOMIC_SEQ_CST));
+	uint32_t seen = A0 ? RD32(A0) : 0, cnt = __atomic_load_n(&signal_counter, __ATOMIC_SEQ_CST);
+	if (A0) WR32(A0, cnt);
+	{   /* RECOMP_SIGNAL_LOG=1: what the guest waits for, every 4096th call (~2 lines a second at the rate the
+		 * 2026-11-28 stall reached). The kernel sleeps while its last-seen word equals the completion counter and
+		 * then stores the counter into it; the counter only moves on a KICK (a scene's GPU work) or a transfer
+		 * submit -- so a run of these whose counter never advances is a guest waiting for a kick nothing sends. */
+		static int on = -1; static unsigned long n;
+		if (on < 0) { const char *e = getenv("RECOMP_SIGNAL_LOG"); on = e && *e == '1'; }
+		if (on && ++n % 4096 == 0) {
+			extern void plat_thread_name(char *buf, size_t n); char tn[32] = "";
+			plat_thread_name(tn, sizeof tn);
+			fprintf(stderr, "    gpu signal wait #%lu [%s] last-seen %08x counter %u lr %08x\n",
+			        n, tn, seen, cnt, c->r[14]);
+		}
+	}
 	RET(0);
 }
 

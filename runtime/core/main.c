@@ -34,6 +34,7 @@ __thread uint64_t recomp_excl_val64;   /* ldrexd/strexd */
 __thread uint32_t recomp_tpidruro;      /* the guest thread's TLS pointer */
 static pthread_mutex_t host_lock = PTHREAD_MUTEX_INITIALIZER;   /* the allocator and the call log */
 static uint64_t ncalls, budget = 200000, nlog = 400, log_from;
+static int import_stats(void) { static int v = -1; if (v < 0) { const char *e = getenv("RECOMP_IMPORT_STATS"); v = !(e && *e == '0'); } return v; }   /* the per-import call log (RECOMP_IMPORT_STATS=0: off, for a run whose speed matters) */
 int recomp_budget_hit;   /* the import budget is spent: window.c ends the run from its own loop (main thread) */
 
 /* the Vita runs user code in RunFast mode (flush-to-zero, default NaN): the same on each host
@@ -405,14 +406,23 @@ void recomp_call_external(Cpu *c, uint32_t addr) {
 		}
 	}
 	gfxcov_api(name, fn, c, 0);   /* RECOMP_GFX_COVERAGE */
-	pthread_mutex_lock(&host_lock);
-	uint64_t k = ++ncalls;
-	count(name);
-	if (!my_last && nlasts < 64) my_last = &lasts[nlasts++];
-	if (my_last) { my_last->name = name; my_last->lr = c->r[14]; my_last->r0 = c->r[0]; my_last->r1 = c->r[1]; my_last->n++; my_last->at = k; }
-	if ((k <= nlog || (log_from && k >= log_from)) && log_frame_ok())
+	/* The call counter is what the budget reads: an atomic, never under the lock. Everything else below is
+	 * diagnostics, and it used to cost a global mutex plus a linear scan of the call table on EVERY imported
+	 * function. On Horizon an uncontended pthread mutex is a kernel arbitration syscall, and PS Nova makes
+	 * millions of libc imports per run -- 2,556,658 strcmp calls in one session (2026-11-28) -- which put
+	 * 20-40 us on each of them: the guest's frames arrived 14 s apart. RECOMP_IMPORT_STATS=0 skips all of it
+	 * for a performance run (the budget still works; the run just ends without the call histogram). */
+	uint64_t k = __atomic_add_fetch(&ncalls, 1, __ATOMIC_RELAXED);
+	if (import_stats()) {
+		pthread_mutex_lock(&host_lock);
+		count(name);
+		if (!my_last && nlasts < 64) my_last = &lasts[nlasts++];
+		if (my_last) { my_last->name = name; my_last->lr = c->r[14]; my_last->r0 = c->r[0]; my_last->r1 = c->r[1]; my_last->n++; my_last->at = k; }
+		if ((k <= nlog || (log_from && k >= log_from)) && log_frame_ok())
 		fprintf(stderr, "%6llu t%d %-40s %08x %08x %08x %08x lr %08x%s\n", (unsigned long long)k, my_last ? (int)(my_last - lasts) : -1,
 		        name, c->r[0], c->r[1], c->r[2], c->r[3], c->r[14], fn ? "" : "  (stub)");
+		pthread_mutex_unlock(&host_lock);
+	}
 	/* The budget ends the run. Not exit(0) from here: this is a guest thread inside an HLE call, and on Horizon
 	 * that tears the applet down from the wrong thread (the console shows an applet error instead of returning to
 	 * SW2_NEXT_LOAD). The window's own loop (window.c) sees this flag and ends the run from the main thread
@@ -422,7 +432,6 @@ void recomp_call_external(Cpu *c, uint32_t addr) {
 		__atomic_store_n(&recomp_budget_hit, 1, __ATOMIC_RELEASE);
 		if (!window_active()) { summary("budget reached"); exit(0); }
 	}
-	pthread_mutex_unlock(&host_lock);
 	uint32_t a0 = c->r[0], a1 = c->r[1], a2 = c->r[2], a3 = c->r[3];
 	/* no implementation and no module export: the call returns 0 -- or, for the device/network
 	 * families the host doesn't emulate (NP, networking, HTTP/SSL, voice chat, Near), that family's
